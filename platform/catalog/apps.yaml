@@ -2,10 +2,11 @@
 # アプリ台帳（エンジニア組織がレビューするアプリ。変更は CODEOWNERS でレビュー必須）
 #
 # 台帳は 2 か所ある（docs/platform_design.md §3.4）:
-#   このファイル                  : 独自の Security Rules・シークレット・外部への送信・Tier 1 のどれかがあるアプリ。
-#                                   PR でエンジニア組織がレビューし、反映（terraform apply）の前にも承認する
-#   self-service/<app id>.yaml    : 標準の型に収まる Tier 0 のアプリ。レビューも承認もなしで反映する
-#                                   （型から外れた内容は、CI のポリシーチェックが止める）
+#   このファイル                  : Tier 1（個人情報あり）・Webhook 以外の外部 API キー・事前許可外の外部送信・
+#                                   生の fetch() を含むアプリ。PR でエンジニア組織がレビューし、反映前にも承認する
+#   self-service/<app id>.yaml    : Tier 0（非機密）で、標準 Rules テンプレートまたは静的検査を通過した社内限定
+#                                   firestore.rules を使い、シークレットは通知 Webhook のみ・外部送信は事前許可済み
+#                                   （公開 RSS / 通知 Webhook）のみに収まるアプリ。レビューも承認もなしで反映する
 #
 # ここに 1 件追加する PR がマージされると、platform の Terraform が
 # 共有プロジェクト内に「テナント」を払い出す：
@@ -28,23 +29,4 @@
 # secrets         : 必要なシークレットの名前（値はオーナーが登録する。Terraform は入れ物だけを作る）
 # ==============================================================================
 
-apps:
-  news-watcher:
-    display_name: News Watcher
-    description: 社内のニュースチャンネルに、業務に必要な情報を自動で集めて共有する
-    tier: 0
-    department: corp-planning
-    data_class: internal
-    handles_pii: false
-    rules_template: custom
-    external_egress:
-      - rss-feeds-https
-      - slack-webhook-general
-    budget_jpy: 5000
-    owners:
-      - group:fga-news-watcher-owners@example.com
-    admins:
-      - owner@example.com
-    expires: "2027-03-31"
-    secrets:
-      - slack-webhook-general
+apps: {}

@@ -5,8 +5,8 @@
 置けるのは、次をすべて満たすアプリだけ。1 つでも外れると CI のポリシーチェック（`pnpm policy`）が止めるので、そのときは [`../apps.yaml`](../apps.yaml) に登録してレビューを受ける。
 
 - `tier: 0`、`data_class` は `public` か `internal`、`handles_pii: false`
-- `rules_template` は標準テンプレート（`internal-team-collab` か `internal-author-only`）。`apps/<app id>/firestore.rules` は書かない（エミュレータ用に、テンプレートの写し `apps/<app id>/firestore.standard.rules` だけを置く）
-- シークレット（`secrets`）と外部への送信（`external_egress`）がない
+- `rules_template` は標準テンプレート（`internal-team-collab` / `internal-author-only`）、または厳格な静的検査（`email_verified`＋社内ドメイン＋末尾デフォルト拒否＋全 `allow` ガード必須）を通過した社内限定 `apps/<app id>/firestore.rules`（`custom`）
+- シークレット（`secrets`）は通知用 Webhook（`slack-webhook-*` / `google-chat-webhook-*`）のみ、外部送信（`external_egress`）は事前許可済み（`rss-feeds-https` と通知用 Webhook）のみ
 - `owners`・`admins` は社内ドメインのアドレス
 - HTTP 関数がない、`safeFetch` を通さない `fetch()` がない
 

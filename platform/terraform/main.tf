@@ -80,12 +80,15 @@ locals {
   invalid_tier0_data       = [for id, app in local.apps : id if try(app.tier, -1) == 0 && (!contains(["public", "internal"], try(app.data_class, "")) || try(app.handles_pii, false) != false)]
   invalid_expires          = [for id, app in local.apps : id if length(regexall("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", tostring(try(app.expires, "")))) == 0]
   duplicate_ids            = [for id, _ in local.self_service_apps : id if contains(keys(local.reviewed_apps), id)]
-  # セルフサービスの台帳に置けるのは、標準の型だけ（Tier 0・個人情報なし・標準の Rules・シークレットなし・外部送信なし）
+  # セルフサービスの台帳に置けるのは、Tier 0・非機密・事前許可済みの通知 Webhook / 公開 RSS のみ
+  # （Rules は標準テンプレート、または CI 静的検査を通過した社内限定 firestore.rules）
+  self_service_secret_re = "^(?:slack|google-chat)-webhook-[a-z0-9-]+$"
+  self_service_egress_re = "^(?:rss-feeds-https|(?:slack|google-chat)-webhook-[a-z0-9-]+)$"
   invalid_self_service = [for id, app in local.self_service_apps : id if(
     try(app.tier, -1) != 0
-    || !contains(local.standard_rules_templates, try(app.rules_template, "custom"))
-    || length(coalesce(try(app.secrets, null), [])) > 0
-    || length(coalesce(try(app.external_egress, null), [])) > 0
+    || !contains(concat(local.standard_rules_templates, ["custom"]), try(app.rules_template, "custom"))
+    || length([for s in coalesce(try(app.secrets, null), []) : s if length(regexall(local.self_service_secret_re, tostring(s))) == 0]) > 0
+    || length([for e in coalesce(try(app.external_egress, null), []) : e if length(regexall(local.self_service_egress_re, tostring(e))) == 0]) > 0
   )]
   # 関数の Cloud Run サービス名はハイフンを除いて小文字化されるので、それが重なる id は認めない（news-watcher と newswatcher など）
   service_prefixes = [for id, _ in local.apps : replace(id, "-", "")]
@@ -138,7 +141,7 @@ resource "terraform_data" "catalog_check" {
     }
     precondition {
       condition     = length(local.invalid_self_service) == 0
-      error_message = "self-service/ に置けるのは標準の型だけです（tier 0・標準の rules_template・secrets と external_egress なし）。apps.yaml に移してエンジニア組織のレビューを受けてください: ${join(", ", local.invalid_self_service)}"
+      error_message = "self-service/ に置けるのは Tier 0（非機密・通知用 Webhook / 公開 RSS のみ）です。Webhook 以外のシークレット・未許可の外部送信・Tier 1 は apps.yaml に移してエンジニア組織のレビューを受けてください: ${join(", ", local.invalid_self_service)}"
     }
   }
 }

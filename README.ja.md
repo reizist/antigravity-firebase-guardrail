@@ -56,7 +56,7 @@ flowchart LR
 
 | ガードレール | 何を防ぐか | どこで |
 |---|---|---|
-| **レビュー待ちの列を作らない 2 つのレーン** | アプリを作るたびにエンジニアの承認を待つこと。標準の型（Tier 0・個人情報なし・事前に承認した Rules テンプレート・シークレットなし・外部への送信なし）に収まるアプリは `platform/catalog/self-service/` に登録し、レビューも承認もなしでデータベースまで払い出す。それ以外は `apps.yaml` でエンジニアがレビューする | `pnpm policy`（レーンの判定。PR にコメント）、`plan-guard.mjs`（plan がそのアプリのテナントだけのときに限り自動で反映）、CODEOWNERS |
+| **レビュー待ちの列を作らない 2 つのレーン** | アプリを作るたびにエンジニアの承認を待つこと。非機密の Tier 0 で、標準 Rules テンプレート（または厳格な静的検査を通過した社内限定 `firestore.rules`）を使い、シークレットは通知用 Webhook のみ・外部送信は事前許可済み（公開 RSS / 通知 Webhook、`safeFetch` 経由）のみに収まるアプリ（見本の `news-watcher` を含む）は `platform/catalog/self-service/` に登録し、レビューも承認もなしでデータベースまで払い出す。例外（Tier 1・Webhook 以外の外部 API キー・未許可外部送信・生の `fetch()`）だけ `apps.yaml` でエンジニアがレビューする | `pnpm policy`（レーンの判定。PR にコメント）、`plan-guard.mjs`（plan がそのアプリのテナントだけのときに限り自動で反映）、CODEOWNERS |
 | **コードを書く前のデータの確認** | 個人情報・社外秘が、セルフサービスのデータベースに入ること | Skill（個人情報・外部への送信・保持期間を聞く）＋ `pnpm policy`（Tier 0 の `handles_pii: true`・`confidential` を止め、`safeFetch` を通さない `fetch()` を見つける）＋ PR のチェックリスト |
 | **予算アラートと、データベース作成のアラート** | 費用の暴走、台帳を通さないデータベース。予算は Pub/Sub とメールに通知する（通知だけで、課金は止まらない）。監査ログの `CreateDatabase` を通知し、Terraform SA 以外が作ったときは重大として通知する | `budget.tf`、`audit_alerts.tf`（どちらも既定で作る） |
 | **Security Rules の反映は Terraform だけ** | Rules の権限はプロジェクト単位でしか付けられない。アプリのデプロイ経路に渡すと、他のアプリの DB を全開放できてしまう | デプロイ SA に `firebaserules.*` の反映権限を付けない。独自の `apps/*/firestore.rules` は CODEOWNERS でレビュー必須、反映は `deploy.yml` の platform ジョブ（承認つき）。標準テンプレートは `platform/rules-templates/` |
@@ -98,7 +98,7 @@ flowchart LR
 4. 手元の画面（エミュレータ。本番にはつながらない）で動きを確かめ、直してほしい点を伝える
 5. できあがったら「GitHub に PR を作って」と頼む
 
-Google Cloud コンソールも Terraform も触りません。手元の PC に本番のデプロイ権限はありません。標準の型に収まるアプリは、マージされるとエンジニアを挟まずに CI が公開します。エンジニアが確認するのは例外だけで、**レビューする台帳（`apps.yaml`）と独自の Security Rules（`firestore.rules`）の差分** です。シークレットや外部への送信があるアプリ（見本の `news-watcher` など）、独自のアクセス制御が要るアプリがここに入ります。
+Google Cloud コンソールも Terraform も触りません。手元の PC に本番のデプロイ権限はありません。非機密かつポリシー検査を通過した Tier 0 アプリ（見本の `news-watcher` のような通知 Webhook＋公開 RSS＋静的検査通過の社内限定 Rules を含む）は、マージされるとエンジニアを挟まずに CI が公開します。エンジニアが確認するのは例外だけで、**`apps.yaml` に登録するアプリ（Tier 1・Webhook 以外の外部 API キー・事前許可外の外部送信・生の `fetch()`）** だけです。
 
 必要なもの：GitHub アカウント、Antigravity、Node.js 24・`pnpm`、Java 21 以上（エミュレータ用）。
 

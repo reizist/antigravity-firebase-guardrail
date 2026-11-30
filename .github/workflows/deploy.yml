@@ -83,8 +83,18 @@ jobs:
             platform_changed="$(grep -E '^(platform/|apps/[^/]+/firestore\.rules$)' <<<"$changed" || true)"
             if [[ -n "$platform_changed" ]]; then
               platform=true
-              # 基盤に関わる変更が、セルフサービスの台帳だけか（自動で反映するレーンの候補）
-              if ! grep -qvE '^platform/catalog/self-service/[^/]+$' <<<"$platform_changed"; then self_service_only=true; fi
+              # 基盤に関わる変更が、セルフサービスの台帳と静的検査済みのセルフサービスアプリ firestore.rules だけか
+              self_service_only=true
+              while IFS= read -r f; do
+                [[ -z "$f" ]] && continue
+                if [[ "$f" =~ ^platform/catalog/self-service/[^/]+\.yaml$ ]]; then
+                  continue
+                elif [[ "$f" =~ ^apps/([^/]+)/firestore\.rules$ && -f "platform/catalog/self-service/${BASH_REMATCH[1]}.yaml" ]]; then
+                  continue
+                fi
+                self_service_only=false
+                break
+              done <<<"$platform_changed"
             fi
             if grep -qE '^(platform/config\.json|pnpm-lock\.yaml|scripts/deploy_app\.sh)$' <<<"$changed"; then
               # 全アプリのビルド結果・デプロイ方法に関わる変更

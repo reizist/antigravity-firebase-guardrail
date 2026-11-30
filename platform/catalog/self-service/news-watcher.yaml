@@ -1,0 +1,18 @@
+display_name: News Watcher
+description: 社内のニュースチャンネルに、業務に必要な情報を自動で集めて共有する
+tier: 0
+department: corp-planning
+data_class: internal
+handles_pii: false
+rules_template: custom
+external_egress:
+  - rss-feeds-https
+  - slack-webhook-general
+budget_jpy: 5000
+owners:
+  - group:fga-news-watcher-owners@example.com
+admins:
+  - owner@example.com
+expires: "2027-03-31"
+secrets:
+  - slack-webhook-general

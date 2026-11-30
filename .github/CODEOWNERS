@@ -13,7 +13,8 @@
 /platform/                  @reizist
 # 所有者を書かない行は、上の行の指定を外す（セルフサービスの台帳はレビュー不要。README だけはレビューする）
 /platform/catalog/self-service/*.yaml
-/apps/*/firestore.rules     @reizist
+# apps/*/firestore.rules は check.mjs が isInternal()＋デフォルト拒否を厳格検査するため、
+# セルフサービスアプリの Rules 更新は自動反映を許可する（apps.yaml 側のアプリは deploy.yml の platform 承認が必須）
 /apps/*/storage.rules       @reizist
 /scripts/                   @reizist
 /.github/                   @reizist

@@ -26,6 +26,9 @@ const APP_ID_PATTERN = /^[a-z][a-z0-9-]{2,18}[a-z0-9]$/;
 const DATA_CLASSES = ["public", "internal", "confidential"];
 const STANDARD_RULES_TEMPLATES = ["internal-team-collab", "internal-author-only"];
 const RULES_TEMPLATES = [...STANDARD_RULES_TEMPLATES, "custom"];
+const SELF_SERVICE_SECRET_PATTERN = /^(?:slack|google-chat)-webhook-[a-z0-9-]+$/;
+const SELF_SERVICE_EGRESS_PATTERN = /^(?:rss-feeds-https|(?:slack|google-chat)-webhook-[a-z0-9-]+)$/;
+const DEFAULT_DENY_PATTERN = /match\s+\/\{document=\*\*\}\s*\{\s*allow\s+(?:read\s*,\s*write|write\s*,\s*read)\s*:\s*if\s+false\s*;\s*\}/;
 const MAX_APPS = 30; // Hosting 36 サイト・Firestore 100 DB の上限の手前で止める（Terraform の max_apps_per_project と同じ値）
 const TEMPLATES_DIR = "platform/rules-templates";
 const SELF_SERVICE_DIR = "platform/catalog/self-service";
@@ -161,13 +164,19 @@ function checkCatalog(entries, config, today, report) {
       if (!/^[a-z][a-z0-9-]*$/.test(String(secret))) report.error(`${at}: secrets の名前は英小文字・数字・ハイフンにしてください（${secret}）`);
     }
 
-    // セルフサービスの台帳に置けるのは、標準の型だけ（レビューなしで反映されるため）
+    // セルフサービスの台帳に置けるのは、Tier 0・非機密・事前許可済みの通知 Webhook / 公開 RSS のみ
+    // （Rules は標準テンプレート、または厳格な静的検査を通過した社内限定 firestore.rules）
     if (selfService) {
       const toReviewed = "platform/catalog/apps.yaml に登録して、エンジニア組織のレビューを受けてください";
       if (app?.tier !== 0) report.error(`${at}: self-service/ に置けるのは tier: 0 だけです。${toReviewed}`);
-      if (!STANDARD_RULES_TEMPLATES.includes(app?.rules_template)) report.error(`${at}: self-service/ では rules_template に標準テンプレート（${STANDARD_RULES_TEMPLATES.join(" / ")}）を使ってください。独自の Rules が要るなら、${toReviewed}`);
-      if (asArray(app?.secrets ?? []).length > 0) report.error(`${at}: self-service/ ではシークレットを使えません。${toReviewed}`);
-      if (asArray(app?.external_egress ?? []).length > 0) report.error(`${at}: self-service/ では外部への送信（external_egress）ができません。${toReviewed}`);
+      const nonWebhookSecrets = asArray(app?.secrets ?? []).filter((s) => !SELF_SERVICE_SECRET_PATTERN.test(String(s)));
+      if (nonWebhookSecrets.length > 0) {
+        report.error(`${at}: self-service/ で使えるシークレットは通知用 Webhook（slack-webhook-* / google-chat-webhook-*）だけです（${nonWebhookSecrets.join(", ")}）。${toReviewed}`);
+      }
+      const unapprovedEgress = asArray(app?.external_egress ?? []).filter((e) => !SELF_SERVICE_EGRESS_PATTERN.test(String(e)));
+      if (unapprovedEgress.length > 0) {
+        report.error(`${at}: self-service/ で許可されている external_egress は rss-feeds-https と通知用 Webhook だけです（${unapprovedEgress.join(", ")}）。${toReviewed}`);
+      }
       for (const member of [...owners.map((o) => String(o).replace(/^(user|group):/, "")), ...admins.map(String)]) {
         if (!member.toLowerCase().endsWith(`@${config.internal_domain.toLowerCase()}`)) report.error(`${at}: owners / admins は社内ドメイン（${config.internal_domain}）のアドレスにしてください（${member}）`);
       }
@@ -336,6 +345,9 @@ function checkRules(path, config, report, rel) {
   }
 
   if (/\ballow\s+[\w\s,]+;/.test(rules)) report.error(`${at}: 条件のない allow（誰でも許可）は書けません`);
+  if (!DEFAULT_DENY_PATTERN.test(rules)) {
+    report.error(`${at}: 末尾にデフォルト拒否（match /{document=**} { allow read, write: if false; }）を書いてください`);
+  }
   for (const [, operations, condition] of rules.matchAll(/\ballow\s+([\w\s,]+?)\s*:\s*if\s+([\s\S]*?);/g)) {
     const expr = condition.trim();
     if (expr === "false") continue;
@@ -400,9 +412,10 @@ export function checkRepo(root, { today = new Date().toISOString().slice(0, 10) 
   for (const [id, { app }] of Object.entries(entries)) {
     const add = (m) => reasons.get(id).push(m);
     if (app?.tier === 1) add("Tier 1（Rules と IAM をエンジニア組織が確認する）");
-    if (app?.rules_template === "custom") add("独自の Security Rules（rules_template: custom）");
-    if (asArray(app?.secrets ?? []).length > 0) add(`シークレットを使う（${asArray(app.secrets).join(", ")}）`);
-    if (asArray(app?.external_egress ?? []).length > 0) add(`外部へ送信する（${asArray(app.external_egress).join(", ")}）`);
+    const nonWebhookSecrets = asArray(app?.secrets ?? []).filter((s) => !SELF_SERVICE_SECRET_PATTERN.test(String(s)));
+    if (nonWebhookSecrets.length > 0) add(`Webhook 以外のシークレットを使う（${nonWebhookSecrets.join(", ")}）`);
+    const unapprovedEgress = asArray(app?.external_egress ?? []).filter((e) => !SELF_SERVICE_EGRESS_PATTERN.test(String(e)));
+    if (unapprovedEgress.length > 0) add(`事前許可外の外部へ送信する（${unapprovedEgress.join(", ")}）`);
   }
 
   const appsDir = join(root, "apps");

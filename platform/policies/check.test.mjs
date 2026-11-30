@@ -51,9 +51,10 @@ test("コメントに書いた onRequest は違反にしない", () => {
 });
 
 test("有効期限（expires）が過ぎた・形式が違うアプリは通さない", () => {
-  hasError(fixture(({ edit }) => edit("platform/catalog/apps.yaml", (s) => s.replace(/expires: .*/, 'expires: "2026-01-31"'))), /有効期限（2026-01-31）を過ぎています/);
-  hasError(fixture(({ edit }) => edit("platform/catalog/apps.yaml", (s) => s.replace(/expires: .*/, 'expires: "来年度末"'))), /expires（有効期限）を YYYY-MM-DD/);
-  hasError(fixture(({ edit }) => edit("platform/catalog/apps.yaml", (s) => s.replace(/ +expires: .*\n/, ""))), /expires（有効期限）を YYYY-MM-DD/);
+  const catalog = "platform/catalog/self-service/news-watcher.yaml";
+  hasError(fixture(({ edit }) => edit(catalog, (s) => s.replace(/expires: .*/, 'expires: "2026-01-31"'))), /有効期限（2026-01-31）を過ぎています/);
+  hasError(fixture(({ edit }) => edit(catalog, (s) => s.replace(/expires: .*/, 'expires: "来年度末"'))), /expires（有効期限）を YYYY-MM-DD/);
+  hasError(fixture(({ edit }) => edit(catalog, (s) => s.replace(/expires: .*\n/, ""))), /expires（有効期限）を YYYY-MM-DD/);
 });
 
 test("台帳にないアプリのディレクトリは通さない", () => {
@@ -69,9 +70,10 @@ test("firebase.json は自分のサイト・DB・codebase だけを参照する"
   hasError(result, /functions\.codebase は news-watcher/);
 });
 
-test("Security Rules の全開放・isInternal() を通らない allow は通さない", () => {
+test("Security Rules の全開放・isInternal() を通らない allow・デフォルト拒否欠落は通さない", () => {
   const rules = "apps/news-watcher/firestore.rules";
   hasError(fixture(({ edit }) => edit(rules, (s) => s.replace("allow read, write: if false;", "allow read, write: if true;"))), /全開放は書けません/);
+  hasError(fixture(({ edit }) => edit(rules, (s) => s.replace(/match \/\{document=\*\*\}[\s\S]*?\}/, ""))), /末尾にデフォルト拒否/);
   hasError(fixture(({ edit }) => edit(rules, (s) => s.replace("match /articles/{articleId} {\n      allow read: if isInternal();", "match /articles/{articleId} {\n      allow read: if request.auth != null;"))), /allow read の条件は isInternal\(\)/);
   hasError(fixture(({ edit }) => edit(rules, (s) => s.replace("allow delete: if isEditor();", "allow delete: if isEditor() || request.auth != null;"))), /allow delete の条件は isInternal\(\)/);
   hasError(fixture(({ edit }) => edit(rules, (s) => s.replace(DOMAIN_PATTERN, "attacker[.]example"))), /社内ドメインが platform\/config\.json の internal_domain/);
@@ -126,12 +128,13 @@ const withSelfService = (mutate = () => {}, entry = selfServiceEntry()) =>
   });
 const lane = (result, id) => result.lanes.find((l) => l.id === id);
 
-test("news-watcher はエンジニア組織の確認が要る（独自の Rules・シークレット・外部への送信）", () => {
+test("news-watcher は非機密＋静的検査通過 Rules＋通知 Webhook/公開 RSS のみのため AUTO_APPROVE_ELIGIBLE", () => {
   const result = checkRepo(ROOT, { today: TODAY });
-  assert.equal(result.verdict, "ENGINEER_REVIEW_REQUIRED");
-  assert.equal(lane(result, "news-watcher").verdict, "ENGINEER_REVIEW_REQUIRED");
-  assert.equal(lane(result, "news-watcher").reasons.length, 3);
-  assert.match(renderMarkdown(result), /`news-watcher` \| `ENGINEER_REVIEW_REQUIRED`/);
+  assert.equal(result.verdict, "AUTO_APPROVE_ELIGIBLE");
+  assert.equal(lane(result, "news-watcher").verdict, "AUTO_APPROVE_ELIGIBLE");
+  assert.equal(lane(result, "news-watcher").catalog, "self-service");
+  assert.equal(lane(result, "news-watcher").reasons.length, 0);
+  assert.match(renderMarkdown(result), /`news-watcher` \| `AUTO_APPROVE_ELIGIBLE`/);
 });
 
 test("標準の型に収まるセルフサービスのアプリは AUTO_APPROVE_ELIGIBLE", () => {
@@ -139,21 +142,29 @@ test("標準の型に収まるセルフサービスのアプリは AUTO_APPROVE_
   assert.deepEqual(result.errors, []);
   assert.equal(lane(result, "link-collection").verdict, "AUTO_APPROVE_ELIGIBLE");
   assert.equal(lane(result, "link-collection").catalog, "self-service");
-  // リポジトリ全体では、news-watcher があるので確認が要る
-  assert.equal(result.verdict, "ENGINEER_REVIEW_REQUIRED");
+  assert.equal(result.verdict, "AUTO_APPROVE_ELIGIBLE");
 });
 
-test("セルフサービスの台帳には、標準の型から外れたアプリを置けない", () => {
-  hasError(withSelfService(() => {}, selfServiceEntry("secrets: [slack-webhook]\n")), /self-service\/ ではシークレットを使えません/);
-  hasError(withSelfService(() => {}, selfServiceEntry("external_egress: [some-api]\n")), /self-service\/ では外部への送信/);
+test("セルフサービスの台帳には、Webhook 以外のシークレット・未許可の外部送信・Tier 1・社外ドメインを置けない", () => {
+  hasError(withSelfService(() => {}, selfServiceEntry("secrets: [openai-api-key]\n")), /self-service\/ で使えるシークレットは通知用 Webhook/);
+  hasError(withSelfService(() => {}, selfServiceEntry("external_egress: [some-api]\n")), /self-service\/ で許可されている external_egress/);
   hasError(withSelfService(() => {}, selfServiceEntry().replace("tier: 0", "tier: 1")), /self-service\/ に置けるのは tier: 0 だけ/);
-  hasError(withSelfService(() => {}, selfServiceEntry().replace("internal-team-collab", "custom")), /self-service\/ では rules_template に標準テンプレート/);
   hasError(withSelfService(() => {}, selfServiceEntry().replace(`user:alice@${CONFIG.internal_domain}`, "user:mallory@attacker.example")), /owners \/ admins は社内ドメイン/);
+  // 通知用 Webhook と rss-feeds-https は self-service/ で許可される
+  assert.deepEqual(withSelfService(() => {}, selfServiceEntry("secrets: [slack-webhook-alerts]\nexternal_egress: [rss-feeds-https, slack-webhook-alerts]\n")).errors, []);
   // apps.yaml と同じ id は置けない（テナントの乗っ取りを防ぐ）
-  hasError(fixture(({ write }) => write("platform/catalog/self-service/news-watcher.yaml", selfServiceEntry())), /news-watcher は platform\/catalog\/apps\.yaml にもあります/);
+  hasError(
+    fixture(({ write }) =>
+      write(
+        "platform/catalog/apps.yaml",
+        `apps:\n  news-watcher:\n    display_name: dup\n    description: dup\n    tier: 0\n    department: corp\n    data_class: internal\n    handles_pii: false\n    rules_template: custom\n    owners: [user:a@${CONFIG.internal_domain}]\n    admins: [a@${CONFIG.internal_domain}]\n    expires: "2027-06-30"\n`,
+      ),
+    ),
+    /news-watcher は platform\/catalog\/apps\.yaml にもあります/,
+  );
 });
 
-test("セルフサービスのアプリは、独自の Rules・テンプレート以外の Rules・safeFetch を通さない fetch を持てない", () => {
+test("セルフサービスのアプリは、標準テンプレート指定時の独自 Rules・改ざん写し・safeFetch を通さない fetch を持てない", () => {
   hasError(withSelfService(({ write }) => write("apps/link-collection/firestore.rules", "rules_version = '2';\n")), /firestore\.rules を置けません/);
   hasError(withSelfService(({ write }) => write("apps/link-collection/firebase.json", selfServiceFirebaseJson("firestore.rules"))), /firestore\.rules は firestore\.standard\.rules/);
   // エミュレータ用の写しは、テンプレートと同じ中身でなければならない（違う型のテンプレート・書き換えたもの）
@@ -166,21 +177,31 @@ test("セルフサービスのアプリは、独自の Rules・テンプレー�
   assert.deepEqual(withSelfService(fn('await safeFetch("https://example.org/feed");\n')).errors, []);
 });
 
-test("レビューする台帳のアプリの生の fetch は、違反ではなく確認の理由になる", () => {
-  const result = fixture(({ write }) => write("apps/news-watcher/functions/src/raw.ts", 'export const ping = () => fetch("https://example.org/");\n'));
+test("レビューする台帳（apps.yaml）のアプリの生の fetch は、違反ではなく確認の理由になる", () => {
+  const result = fixture(({ write }) => {
+    write(
+      "platform/catalog/apps.yaml",
+      `apps:\n  reviewed-app:\n    display_name: Reviewed\n    description: Reviewed app\n    tier: 1\n    department: corp\n    data_class: internal\n    handles_pii: true\n    rules_template: internal-team-collab\n    owners: [user:a@${CONFIG.internal_domain}]\n    admins: [a@${CONFIG.internal_domain}]\n    expires: "2027-06-30"\n`,
+    );
+    write("apps/reviewed-app/firebase.json", JSON.stringify({ hosting: { site: `${CONFIG.site_prefix}-reviewed-app`, public: "web/dist" }, firestore: [{ database: "reviewed-app", location: CONFIG.region, rules: "firestore.standard.rules", indexes: "firestore.indexes.json" }], functions: [{ source: "functions", codebase: "reviewed-app" }] }));
+    write("apps/reviewed-app/firestore.standard.rules", readFileSync(join(ROOT, "platform/rules-templates/internal-team-collab.rules"), "utf8"));
+    write("apps/reviewed-app/functions/src/index.ts", `const common = { region: "r", serviceAccount: "app-reviewed-app@p.iam.gserviceaccount.com", maxInstances: 2, labels: {} };\nexport const reviewedApp = {};\n`);
+    write("apps/reviewed-app/functions/src/raw.ts", 'export const ping = () => fetch("https://example.org/");\n');
+  });
   assert.deepEqual(result.errors, []);
-  assert.ok(lane(result, "news-watcher").reasons.some((r) => /safeFetch を通さない fetch/.test(r)));
+  assert.equal(lane(result, "reviewed-app").verdict, "ENGINEER_REVIEW_REQUIRED");
+  assert.ok(lane(result, "reviewed-app").reasons.some((r) => /safeFetch を通さない fetch/.test(r)));
 });
 
 test("Tier 0 は個人情報・confidential を扱えない。handles_pii と rules_template は必須", () => {
-  const catalog = "platform/catalog/apps.yaml";
+  const catalog = "platform/catalog/self-service/news-watcher.yaml";
   const blocked = fixture(({ edit }) => edit(catalog, (s) => s.replace("handles_pii: false", "handles_pii: true")));
   hasError(blocked, /Tier 0 では confidential のデータや個人情報/);
   assert.equal(blocked.verdict, "BLOCKED");
   assert.equal(lane(blocked, "news-watcher").verdict, "BLOCKED");
   hasError(fixture(({ edit }) => edit(catalog, (s) => s.replace("data_class: internal", "data_class: confidential"))), /Tier 0 では confidential/);
-  hasError(fixture(({ edit }) => edit(catalog, (s) => s.replace(/ +handles_pii: false\n/, ""))), /handles_pii（個人情報・顧客データを扱うか）/);
-  hasError(fixture(({ edit }) => edit(catalog, (s) => s.replace(/ +rules_template: custom\n/, ""))), /rules_template は/);
+  hasError(fixture(({ edit }) => edit(catalog, (s) => s.replace(/handles_pii: false\n/, ""))), /handles_pii（個人情報・顧客データを扱うか）/);
+  hasError(fixture(({ edit }) => edit(catalog, (s) => s.replace(/rules_template: custom\n/, ""))), /rules_template は/);
 });
 
 test("標準の Rules テンプレートも、社内ドメインと isInternal() を確かめる", () => {
