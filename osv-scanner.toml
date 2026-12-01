@@ -41,3 +41,13 @@ reason = "firebase-tools の推移的依存（@opentelemetry/core 1.x）。CLI �
 id = "GHSA-w5hq-g745-h8pq"
 ignoreUntil = 2027-02-28T00:00:00Z
 reason = "firebase-tools の推移的依存（gaxios 6 → uuid 9）。buf を渡す v3/v5/v6 の呼び出しがない。上流の更新待ち"
+
+# ---- cross-spawn 7.0.6（firebase-tools・cross-env などの推移的依存） -----------------
+#   Windows でバッチファイル（.bat / .cmd）を起動するときのコマンド注入。CI（Linux）と macOS では該当しない。
+#   Windows でこの基盤を使う場合は、修正版に上がるまで該当しうる。
+#   修正版（7.1.x）は 2026-11-28〜29 の公開で、minimumReleaseAge（7 日）をまだ満たさない。
+#   設定は緩めず、7 日たってから 7.1.2 以上に上げて、この例外を消す。
+[[IgnoredVulns]]
+id = "GHSA-ghv9-86vm-4v8m"
+ignoreUntil = 2026-12-08T00:00:00Z
+reason = "開発・デプロイ用ツールの推移的依存。Windows でのバッチファイル起動時だけの問題で、CI（Linux）では該当しない。修正版が minimumReleaseAge（7 日）を満たすのを待って上げる"
