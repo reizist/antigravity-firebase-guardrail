@@ -9,9 +9,14 @@
 // 自動では反映しない（承認つきの反映に回す）。
 //   - 変更してよいのは module.tenant["<id>"] の中と google_billing_budget.app["<id>"] だけ
 //   - 削除だけの変更と、データベースを消す変更（作り直しを含む）は認めない
-//   - アプリを足すと必ず変わる共通のリソース 2 つは、変わり方を確かめて認める
+//     （止めたアプリの再開で消える「サイトを無効にする」リリースだけは別。消しても何も壊れない）
+//   - アプリを足すと変わる共通のリソース 3 つは、変わり方を確かめて認める
 //       terraform_data.catalog_check           : 台帳の検証（app id の一覧が変わるだけ）
 //       google_identity_platform_config.this   : Auth の許可ドメインに、そのアプリのサイトが増えるだけ
+//       google_artifact_registry_repository_iam_member.npm_remote_readers["<オーナー>"]
+//                                              : 新しいオーナーに、npm リモートリポジトリの読み取りを足すだけ
+//                                                （社内ドメインのメンバーへの reader の追加に限る。これを認めないと、
+//                                                  初めてアプリを作る人の台帳が、毎回承認つきのレーンに回ってしまう）
 // ==============================================================================
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -33,7 +38,15 @@ function onlyAddsTenantDomains(change, ids, sitePrefix) {
   return now.filter((d) => !old.has(d)).every((d) => allowed.has(d));
 }
 
-export function checkPlan(plan, selfServiceIds, { sitePrefix = "" } = {}) {
+/** npm リモートリポジトリの読み取りを、社内ドメインのメンバーに足すだけか */
+function onlyAddsRegistryReader(rc, internalDomain) {
+  const member = /^google_artifact_registry_repository_iam_member\.npm_remote_readers\["((?:user|group):[^"@\s]+@([^"@\s]+))"\]$/.exec(rc.address);
+  if (member === null || internalDomain === "" || member[2].toLowerCase() !== internalDomain.toLowerCase()) return false;
+  const after = rc.change?.after ?? {};
+  return after.role === "roles/artifactregistry.reader" && after.member === member[1] && (after.condition ?? []).length === 0;
+}
+
+export function checkPlan(plan, selfServiceIds, { sitePrefix = "", internalDomain = "" } = {}) {
   const ids = new Set(selfServiceIds);
   const violations = [];
   const changes = [];
@@ -44,9 +57,12 @@ export function checkPlan(plan, selfServiceIds, { sitePrefix = "" } = {}) {
     const updateOnly = actions.length === 1 && actions[0] === "update";
     if (rc.address === "terraform_data.catalog_check" && updateOnly) continue;
     if (rc.address === "google_identity_platform_config.this" && updateOnly && onlyAddsTenantDomains(rc.change, ids, sitePrefix)) continue;
+    if (actions.length === 1 && actions[0] === "create" && onlyAddsRegistryReader(rc, internalDomain)) continue;
     const id = OWNED.map((re) => re.exec(rc.address)?.[1]).find((v) => v !== undefined);
     if (id === undefined || !ids.has(id)) {
       violations.push(`${rc.address}: セルフサービスのアプリのテナント以外の変更です（${actions.join("+")}）`);
+    } else if (actions.length === 1 && actions[0] === "delete" && rc.type === "google_firebase_hosting_release") {
+      continue; // 止めたアプリの再開（enabled: false を外した）
     } else if (actions.length === 1 && actions[0] === "delete") {
       violations.push(`${rc.address}: 削除は承認なしでは反映しません`);
     } else if (rc.type === "google_firestore_database" && actions.includes("delete")) {
@@ -63,8 +79,8 @@ export function selfServiceIds(root) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-  const { site_prefix: sitePrefix } = JSON.parse(readFileSync(join(root, "platform", "config.json"), "utf8"));
-  const { ok, violations, changes } = checkPlan(JSON.parse(readFileSync(process.argv[2], "utf8")), selfServiceIds(root), { sitePrefix });
+  const { site_prefix: sitePrefix, internal_domain: internalDomain } = JSON.parse(readFileSync(join(root, "platform", "config.json"), "utf8"));
+  const { ok, violations, changes } = checkPlan(JSON.parse(readFileSync(process.argv[2], "utf8")), selfServiceIds(root), { sitePrefix, internalDomain });
   for (const c of changes) console.log(`  ${c}`);
   if (!ok) {
     for (const v of violations) console.error(`❌ ${v}`);

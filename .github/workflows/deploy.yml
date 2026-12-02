@@ -6,20 +6,34 @@
 #                承認つき : plan を確認して承認してから apply（Environment "platform"）
 #                自動     : 変わったのがセルフサービスの台帳（platform/catalog/self-service/）だけで、
 #                           plan の中身もそのアプリのテナントの作成・変更だけのとき（plan-guard.mjs）。承認なしで apply
-#   apps     : apps/<app>/** が変わったアプリだけを、デプロイ SA（fga-deployer）で firebase deploy
-#              （Hosting・Functions・インデックス。Rules は含めない）
+#   apps     : apps/<app>/** が変わったアプリだけを、3 つのジョブに分けて反映する（Rules は含めない）
+#                app-build   : テストとビルド。Google Cloud の認証情報を取れない（id-token も Environment もない）
+#                app-deploy  : 関数・インデックス。テナントごとの SA deploy-<app>@（Environment "app-<app>"）
+#                app-hosting : 画面。共有の SA fga-hosting@（Environment "hosting"）。アプリのコードを実行しない
+#
+# どのジョブが、どの SA を借用できるか（docs/platform_design.md §4.3）
+#   SA の借用は「このリポジトリ × main × GitHub Environment」が合うジョブだけに許している
+#   （platform/terraform/bootstrap/github_wif.tf）。Environment はこのファイルで決まり、ジョブの中で動く
+#   コードからは変えられない。アプリのコードが動くのは app-build（何も借用できない）と
+#   app-deploy（自分のテナントの deploy-<app>@ だけ）で、terraform-sa と fga-hosting には届かない。
+#   このファイルの変更は CODEOWNERS でエンジニア組織のレビューが必須。
 #
 # 必要な設定（docs/runbook.md §6）:
 #   - リポジトリの変数 GCP_WIF_PROVIDER（未設定の間は何もしない）
 #   - Environment "platform"（Required reviewers にエンジニア組織。apply の前に plan を確認して承認する）
+#   - Environment "platform-auto" / "hosting" / "app-<app>" は、保護なしでよい（なければ最初の実行で自動で作られる）
 #   - 予算アラート・監査アラートの設定は platform/config.json（リポジトリの変数は使わない）
-# 認証は Workload Identity Federation（鍵なし）。SA を借用できるのは main で動くこのワークフローだけ。
+# 認証は Workload Identity Federation（鍵なし）。
 # ==============================================================================
 name: deploy
 
 on:
   push:
     branches: [main]
+  # 毎日 1 回、platform の plan を取り直す。有効期限（expires）を過ぎたアプリを止めるため
+  # （期限は plan の時刻で判定する。platform/terraform/main.tf の stopped_apps）
+  schedule:
+    - cron: "17 18 * * *" # 03:17 JST
   workflow_dispatch:
     inputs:
       platform:
@@ -63,15 +77,21 @@ jobs:
         run: |
           set -euo pipefail
           all_apps() { find apps -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort; }
+          app_id_re='^[a-z][a-z0-9-]{2,18}[a-z0-9]$'
           platform=false
           self_service_only=false
           apps=""
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            # 定期実行：platform だけ。期限切れのセルフサービスのアプリは承認なしで止める
+            # （plan にほかの変更があれば plan-guard が止め、承認つきのレーンに回る）
+            platform=true
+            self_service_only=true
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             platform="$INPUT_PLATFORM"
             if [[ "$INPUT_APP" == "all" ]]; then
               apps="$(all_apps)"
             elif [[ -n "$INPUT_APP" ]]; then
-              [[ "$INPUT_APP" =~ ^[a-z][a-z0-9-]{2,18}[a-z0-9]$ && -d "apps/$INPUT_APP" ]] || { echo "::error::apps/$INPUT_APP がありません"; exit 1; }
+              [[ "$INPUT_APP" =~ $app_id_re && -d "apps/$INPUT_APP" ]] || { echo "::error::apps/$INPUT_APP がありません"; exit 1; }
               apps="$INPUT_APP"
             fi
           elif [[ -z "$BEFORE" || "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
@@ -96,15 +116,18 @@ jobs:
                 break
               done <<<"$platform_changed"
             fi
-            if grep -qE '^(platform/config\.json|pnpm-lock\.yaml|scripts/deploy_app\.sh)$' <<<"$changed"; then
+            if grep -qE '^(platform/config\.json|pnpm-lock\.yaml|scripts/(deploy_app|deploy_hosting|lib)\.sh)$' <<<"$changed"; then
               # 全アプリのビルド結果・デプロイ方法に関わる変更
               apps="$(all_apps)"
             else
               apps="$(grep -E '^apps/[^/]+/' <<<"$changed" | grep -vE '^apps/[^/]+/firestore\.rules$' | cut -d/ -f2 | sort -u || true)"
+              # セルフサービスの台帳が変わったアプリも対象にする（止めたアプリを再開したら、画面をデプロイし直す）
+              apps="$(printf '%s\n%s\n' "$apps" "$(grep -E '^platform/catalog/self-service/[^/]+\.yaml$' <<<"$changed" | xargs -n1 basename 2>/dev/null | sed 's/\.yaml$//' || true)" | sort -u)"
             fi
           fi
-          # 削除されたアプリは除く
-          apps_json="$(for app in $apps; do [[ -d "apps/$app" ]] && echo "$app"; done | jq -R . | jq -sc .)"
+          # 削除されたアプリは除く。app id の形式に合わないディレクトリも除く
+          # （app id は Environment の名前 app-<id> と SA の名前 deploy-<id> になる）
+          apps_json="$(for app in $apps; do [[ -d "apps/$app" && "$app" =~ $app_id_re ]] && echo "$app"; done | jq -R . | jq -sc .)"
           {
             echo "platform=$platform"
             echo "self_service_only=$self_service_only"
@@ -119,6 +142,8 @@ jobs:
     if: needs.changes.outputs.platform == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # 保護なしの Environment（plan と、セルフサービスの自動反映）。terraform-sa の借用に必要
+    environment: platform-auto
     permissions:
       contents: read
       id-token: write
@@ -133,6 +158,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # 台帳と Security Rules を、反映の直前にもう一度確かめる（ここで違反があれば、plan も apply もしない）
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: ポリシーチェック
+        run: pnpm policy
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
@@ -194,6 +227,7 @@ jobs:
     if: needs.platform-plan.outputs.lane == 'auto'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: platform-auto
     permissions:
       contents: read
       id-token: write
@@ -225,19 +259,70 @@ jobs:
       - name: terraform apply（セルフサービスのアプリのテナントの払い出し）
         run: terraform -chdir=platform/terraform apply -input=false -lock-timeout=5m platform.tfplan
 
-  apps:
-    name: app / ${{ matrix.app }}
-    needs: [changes, platform-apply, platform-apply-auto]
+  # ---- アプリ：ビルド（認証情報なし） ---------------------------------------------
+  # アプリのテストとビルド（アプリのオーナーが書いたコード）は、ここでだけ動かす。
+  # id-token の権限も Environment もないので、このジョブからはどの SA も借用できない
+  app-build:
+    name: app / ${{ matrix.app }} / build
+    needs: changes
+    if: needs.changes.outputs.apps != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.changes.outputs.apps) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: ポリシーチェック（デプロイの直前にもう一度）
+        run: pnpm policy
+      - name: テストとビルド（このアプリだけ）
+        env:
+          APP_ID: ${{ matrix.app }}
+        run: |
+          pnpm --filter "./apps/${APP_ID}/**" --if-present test
+          pnpm --filter "./apps/${APP_ID}/**" --if-present build
+      - name: 成果物をまとめる（関数のバンドルと、画面のファイル）
+        env:
+          APP_ID: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out/functions-lib" "$out/web-dist"
+          [[ -d "apps/$APP_ID/functions/lib" ]] && cp -R "apps/$APP_ID/functions/lib/." "$out/functions-lib/"
+          [[ -d "apps/$APP_ID/web/dist" ]] && cp -R "apps/$APP_ID/web/dist/." "$out/web-dist/"
+          echo "$GITHUB_SHA" > "$out/commit"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-${{ matrix.app }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 3
+
+  # ---- アプリ：関数・インデックス（テナントごとの SA） -------------------------------
+  # firebase deploy は関数のコードを読み込んで実行するので、このジョブでもアプリのコードが動く。
+  # 借用できるのは Environment "app-<app>" に結び付いた deploy-<app>@ だけで、
+  # その SA が使える実行 SA は自分の app-<app>@ だけ（他のアプリの DB・シークレットには届かない）
+  app-deploy:
+    name: app / ${{ matrix.app }} / functions
+    needs: [changes, app-build, platform-apply, platform-apply-auto]
     # platform の反映が要るときは、その後で（新しいアプリのテナントが先に必要なため）。失敗・却下されたらデプロイしない
     if: >-
       always() &&
-      needs.changes.result == 'success' &&
-      needs.changes.outputs.apps != '[]' &&
+      needs.app-build.result == 'success' &&
       (needs.changes.outputs.platform != 'true' ||
        needs.platform-apply.result == 'success' ||
        needs.platform-apply-auto.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: app-${{ matrix.app }}
     permissions:
       contents: read
       id-token: write
@@ -255,18 +340,65 @@ jobs:
           node-version-file: .nvmrc
       - run: corepack enable pnpm
       - run: pnpm install --frozen-lockfile
-      - name: ポリシーチェック（デプロイの直前にもう一度）
-        run: pnpm policy
-      - name: テストとビルド
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-${{ matrix.app }}
+          path: ${{ runner.temp }}/out
+      - name: ビルド済みの関数を置く
+        env:
+          APP_ID: ${{ matrix.app }}
         run: |
-          pnpm test
-          pnpm build
-      # 認証情報は、ビルド・テストが終わってから取得する
+          set -euo pipefail
+          if [[ -n "$(ls -A "$RUNNER_TEMP/out/functions-lib" 2>/dev/null)" ]]; then
+            mkdir -p "apps/$APP_ID/functions/lib"
+            cp -R "$RUNNER_TEMP/out/functions-lib/." "apps/$APP_ID/functions/lib/"
+          fi
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: fga-deployer@${{ needs.changes.outputs.project_id }}.iam.gserviceaccount.com
-      - name: firebase deploy（Hosting・Functions・インデックス。Rules は含めない）
+          service_account: deploy-${{ matrix.app }}@${{ needs.changes.outputs.project_id }}.iam.gserviceaccount.com
+      - name: firebase deploy（関数・インデックス。Rules と Hosting は含めない）
         env:
           APP_ID: ${{ matrix.app }}
         run: ./scripts/deploy_app.sh "$APP_ID"
+
+  # ---- アプリ：画面（共有の SA。アプリのコードを実行しない） ---------------------------
+  # Hosting の権限はサイト単位で付けられないので、アプリのコードが動かないこのジョブだけに持たせる。
+  # ここで実行するのは、基盤のスクリプトと、ロックファイルで固定した firebase-tools だけ
+  # （依存のインストール時のスクリプトも実行しない）。デプロイ先のサイトは scripts/deploy_hosting.sh が app id から決める
+  app-hosting:
+    name: app / ${{ matrix.app }} / hosting
+    needs: [changes, app-deploy]
+    if: always() && needs.app-deploy.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: hosting
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        app: ${{ fromJSON(needs.changes.outputs.apps) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-${{ matrix.app }}
+          path: ${{ runner.temp }}/out
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: fga-hosting@${{ needs.changes.outputs.project_id }}.iam.gserviceaccount.com
+      - name: firebase deploy（Hosting だけ。サイトは基盤が決める）
+        env:
+          APP_ID: ${{ matrix.app }}
+        run: ./scripts/deploy_hosting.sh "$APP_ID" "$RUNNER_TEMP/out/web-dist"

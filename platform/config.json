@@ -5,5 +5,8 @@
   "site_prefix": "fga",
   "github_repository": "your-org/your-repo",
   "deploy_ref": "refs/heads/main",
-  "deployer_impersonators": []
+  "deployer_impersonators": [],
+  "platform_maintainers": [],
+  "max_instances_per_function": 3,
+  "stop_billing_at_budget": false
 }

@@ -13,6 +13,8 @@ owners:
   - group:fga-news-watcher-owners@example.com
 admins:
   - owner@example.com
+github_maintainers:
+  - your-github-login
 expires: "2027-03-31"
 secrets:
   - slack-webhook-general

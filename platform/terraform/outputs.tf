@@ -3,9 +3,9 @@ output "project_id" {
   value       = local.project_id
 }
 
-output "deployer_service_account" {
-  description = "アプリのデプロイ SA（GitHub Actions のアプリ用ワークフローが借用する）"
-  value       = google_service_account.deployer.email
+output "hosting_service_account" {
+  description = "Hosting のデプロイ SA（GitHub Environment hosting のジョブが借用する。関数・インデックスのデプロイ SA はテナントごと：tenants.<id>.deployer_service_account）"
+  value       = google_service_account.hosting.email
 }
 
 output "npm_registry_url" {
@@ -37,15 +37,18 @@ output "tenants" {
   description = "テナントごとの情報（apps/<id>/ の firebase.json・関数・画面の設定に使う）"
   value = {
     for id, t in module.tenant : id => {
-      url                     = t.url
-      site_id                 = t.site_id
-      database                = t.database
-      functions_codebase      = t.functions_codebase
-      functions_export_group  = t.functions_export_group
-      runtime_service_account = t.runtime_service_account
-      secrets                 = t.secrets
-      rules_mode              = t.rules_mode
-      web_config              = t.web_config
+      url                      = t.url
+      state                    = t.state
+      site_id                  = t.site_id
+      database                 = t.database
+      functions_codebase       = t.functions_codebase
+      functions_export_group   = t.functions_export_group
+      runtime_service_account  = t.runtime_service_account
+      deployer_service_account = t.deployer_service_account
+      log_view                 = t.log_view
+      secrets                  = t.secrets
+      rules_mode               = t.rules_mode
+      web_config               = t.web_config
     }
   }
 }

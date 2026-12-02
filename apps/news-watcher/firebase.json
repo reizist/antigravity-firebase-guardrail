@@ -38,9 +38,6 @@
           }
         ]
       }
-    ],
-    "predeploy": [
-      "pnpm --dir \"$PROJECT_DIR/web\" build"
     ]
   },
   "firestore": [
@@ -66,9 +63,6 @@
         "build.mjs",
         "vitest.config.*",
         ".secret.local"
-      ],
-      "predeploy": [
-        "pnpm --dir \"$RESOURCE_DIR\" build"
       ]
     }
   ],

@@ -1,54 +1,63 @@
 # ==============================================================================
-# アプリのデプロイ SA（fga-deployer）— GitHub Actions のアプリ用ワークフローだけが借用する
-#   付けるもの  : Hosting・インデックス・Functions・スケジューラのデプロイに必要な権限
-#   付けないもの: Security Rules（firebaserules.*）→ Rules の反映は Terraform（terraform-sa）だけ
-#   Hosting と Functions の新規作成は PJ 単位の権限しかないため、他のアプリを上書きしないことは
-#   CI のポリシーチェック（firebase.json の参照先・関数名の接頭辞）で守る（docs/platform_design.md §3.2）
+# デプロイの ID（GitHub Actions が Workload Identity Federation で借用する）
+#
+#   deploy-<app>（テナントごと。modules/app-tenant）
+#       関数・インデックスのデプロイ。firebase deploy は関数のコードを読み込んで実行するので、
+#       このジョブではアプリのコードが動く。そこで SA をテナントごとに分け、
+#       借用できる実行 SA を自分の app-<app>@ だけにする（他のアプリの実行 SA で関数を動かせない
+#       ＝ 他のアプリの DB・シークレットに届かない）。
+#       借用できるのは Environment "app-<app>" のジョブだけ
+#   fga-hosting（共有。このファイル）
+#       Hosting のデプロイ。Hosting の権限はサイト単位で付けられない（PJ 単位）ので、
+#       アプリのコードを一切実行しないジョブ（scripts/deploy_hosting.sh）だけに持たせ、
+#       デプロイ先のサイトは台帳の app id から基盤が決める。
+#       借用できるのは Environment "hosting" のジョブだけ
+#
+#   どちらにも付けないもの: Security Rules の反映（firebaserules.*）・DB の作成・PJ の IAM の変更・
+#   シークレットの値の読み取り。Rules の反映は Terraform（terraform-sa）だけ（docs/platform_design.md §3.3）
+#
+#   このファイルには、テナントごとのデプロイ SA が共通で使うもの（カスタムロール・ビルド SA・
+#   サービスエージェントのロール）と fga-hosting を置く
 # ==============================================================================
 
-resource "google_service_account" "deployer" {
+locals {
+  # principalSet の先頭（この後ろに GitHub Environment の名前を付ける）
+  github_principal_prefix = "principalSet://iam.googleapis.com/${local.github_wif_pool_name}/attribute.repo_ref_env/${local.github_repository}:${local.deploy_ref}"
+}
+
+# ------------------------------------------------------------------------------
+# Hosting のデプロイ SA（fga-hosting）
+# ------------------------------------------------------------------------------
+resource "google_service_account" "hosting" {
   project      = local.project_id
-  account_id   = "fga-deployer"
-  display_name = "Citizen apps deployer (GitHub Actions)"
-  description  = "アプリの firebase deploy（Hosting・Functions・インデックス）用。Security Rules の権限は持たない"
+  account_id   = "fga-hosting"
+  display_name = "Citizen apps hosting deployer (GitHub Actions)"
+  description  = "Hosting のデプロイ専用。アプリのコードを実行しないジョブだけが借用する"
 
   depends_on = [google_project_service.apis]
 }
 
-locals {
-  deployer_roles = [
-    "roles/firebasehosting.admin",    # Hosting のデプロイ（サイト単位の IAM はない）
-    "roles/datastore.indexAdmin",     # Firestore のインデックス
-    "roles/cloudfunctions.developer", # Functions のデプロイ
-    "roles/cloudscheduler.admin",     # スケジュール関数のジョブ
-    "roles/eventarc.developer",       # Firestore トリガー
-    "roles/run.viewer",               # 第 2 世代の Functions の状態確認
-    "roles/artifactregistry.reader",  # npm リモートリポジトリからの取得
-    "roles/secretmanager.viewer",     # 関数が使うシークレットの存在確認（値は読まない）
-    "roles/firebase.viewer",          # firebase CLI がプロジェクト情報を読む
+resource "google_project_iam_member" "hosting" {
+  for_each = toset([
+    "roles/firebasehosting.admin", # Hosting のデプロイ（サイト単位の IAM はない）
+    "roles/firebase.viewer",       # firebase CLI がプロジェクト情報を読む
     "roles/serviceusage.serviceUsageConsumer",
-  ]
+  ])
+  project = local.project_id
+  role    = each.key
+  member  = "serviceAccount:${google_service_account.hosting.email}"
 }
 
-resource "google_project_iam_member" "deployer" {
-  for_each = toset(local.deployer_roles)
-  project  = local.project_id
-  role     = each.key
-  member   = "serviceAccount:${google_service_account.deployer.email}"
-}
-
-# GitHub Actions からの借用（このリポジトリの、デプロイ用ブランチで動くワークフローだけ。PR のブランチからは借用できない）
-resource "google_service_account_iam_member" "deployer_github" {
-  service_account_id = google_service_account.deployer.name
+resource "google_service_account_iam_member" "hosting_github" {
+  service_account_id = google_service_account.hosting.name
   role               = "roles/iam.workloadIdentityUser"
-  member             = "principalSet://iam.googleapis.com/${local.github_wif_pool_name}/attribute.repo_ref/${local.github_repository}:${local.deploy_ref}"
+  member             = "${local.github_principal_prefix}:hosting"
 }
 
-# エンジニア組織によるローカルからの借用（CI を作る前の初回デプロイと、デプロイ SA の権限が足りるかの確認用）
-#   gcloud auth application-default login --impersonate-service-account=fga-deployer@<project>.iam.gserviceaccount.com
-resource "google_service_account_iam_member" "deployer_impersonators" {
+# エンジニア組織によるローカルからの借用（CI を作る前の初回デプロイ用）
+resource "google_service_account_iam_member" "hosting_impersonators" {
   for_each           = toset(local.deployer_impersonators)
-  service_account_id = google_service_account.deployer.name
+  service_account_id = google_service_account.hosting.name
   role               = "roles/iam.serviceAccountTokenCreator"
   member             = each.key
 }
@@ -59,24 +68,17 @@ resource "google_service_account_iam_member" "deployer_impersonators" {
 #   組織ポリシー（iam.automaticIamGrantsForDefaultServiceAccounts）で既定 SA への自動付与を止めている組織では、
 #   既定 SA にロールが付かない。ビルドに必要なロールだけを付ける。
 #   （関数の実行 SA は各アプリの app-<id>@ を必ず指定させるので、既定 SA が実行に使われることはない）
+#   各テナントのデプロイ SA がこの SA を使えるようにする設定は modules/app-tenant
 # ------------------------------------------------------------------------------
 locals {
   compute_default_sa = "${data.google_project.this.number}-compute@developer.gserviceaccount.com"
+  appspot_default_sa = "${local.project_id}@appspot.gserviceaccount.com"
 }
 
 resource "google_project_iam_member" "functions_builder" {
   project = local.project_id
   role    = "roles/cloudbuild.builds.builder"
   member  = "serviceAccount:${local.compute_default_sa}"
-
-  depends_on = [google_project_service.apis]
-}
-
-# デプロイ SA がビルド SA を使えるようにする
-resource "google_service_account_iam_member" "deployer_act_as_builder" {
-  service_account_id = "projects/${local.project_id}/serviceAccounts/${local.compute_default_sa}"
-  role               = "roles/iam.serviceAccountUser"
-  member             = "serviceAccount:${google_service_account.deployer.email}"
 
   depends_on = [google_project_service.apis]
 }
@@ -99,18 +101,7 @@ resource "google_project_iam_member" "functions_service_agents" {
   depends_on = [google_project_service.apis]
 }
 
-# firebase-tools は関数を含むデプロイの前に、App Engine の既定 SA への actAs を必ず確認し、なければ止まる
-# （関数の実行 SA を指定していても。firebase-tools の checkServiceAccountIam）。
-# この SA にはロールを何も付けないので、借用できても権限は増えない（docs/platform_design.md §9）
-resource "google_service_account_iam_member" "deployer_act_as_appspot" {
-  service_account_id = "projects/${local.project_id}/serviceAccounts/${local.project_id}@appspot.gserviceaccount.com"
-  role               = "roles/iam.serviceAccountUser"
-  member             = "serviceAccount:${google_service_account.deployer.email}"
-
-  depends_on = [google_project_service.apis]
-}
-
-# 既定のロールにない、デプロイに必要な最小限の権限（docs/platform_design.md §9）
+# 既定のロールにない、関数のデプロイに必要な最小限の権限（docs/platform_design.md §9）。各テナントのデプロイ SA に付ける
 #   - run.services.setIamPolicy: firebase-tools がスケジュール関数の Cloud Run サービスに invoker（実行 SA）を設定する
 #   - firebaserules.rulesets.test: firebase.json に rules があると、インデックスのデプロイでも Rules のコンパイル確認が呼ばれる
 #     （コンパイルの確認だけで、Rules の作成・反映はできない。反映は terraform-sa だけ）
@@ -119,16 +110,10 @@ resource "google_project_iam_custom_role" "deployer_extras" {
   project     = local.project_id
   role_id     = "fgaDeployerExtras"
   title       = "FGA deployer extras"
-  description = "fga-deployer に追加で必要な権限（スケジュール関数の invoker 設定・Rules のコンパイル確認）"
+  description = "テナントのデプロイ SA（deploy-<app>）に追加で必要な権限（スケジュール関数の invoker 設定・Rules のコンパイル確認）"
   permissions = [
     "run.services.getIamPolicy",
     "run.services.setIamPolicy",
     "firebaserules.rulesets.test",
   ]
-}
-
-resource "google_project_iam_member" "deployer_extras" {
-  project = local.project_id
-  role    = google_project_iam_custom_role.deployer_extras.id
-  member  = "serviceAccount:${google_service_account.deployer.email}"
 }

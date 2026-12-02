@@ -28,6 +28,16 @@ output "runtime_service_account" {
   value       = google_service_account.runtime.email
 }
 
+output "deployer_service_account" {
+  description = "関数・インデックスのデプロイ SA（GitHub Environment app-<id> のジョブが借用する）"
+  value       = google_service_account.deployer.email
+}
+
+output "log_view" {
+  description = "オーナーが自分の関数のログを読むビュー"
+  value       = google_logging_log_view.owners.id
+}
+
 output "secrets" {
   description = "シークレット ID の一覧（defineSecret に指定する名前）"
   value       = [for s in google_secret_manager_secret.app : s.secret_id]
@@ -39,8 +49,13 @@ output "web_app_id" {
 }
 
 output "rules_mode" {
-  description = "反映した Security Rules（標準テンプレートの名前か custom）"
-  value       = local.rules_template
+  description = "反映した Security Rules（標準テンプレートの名前か custom。止めたアプリは stopped）"
+  value       = var.enabled ? local.rules_template : "stopped"
+}
+
+output "state" {
+  description = "running（動いている）か stopped（台帳の enabled: false か、有効期限切れで止めてある）"
+  value       = var.enabled ? "running" : "stopped"
 }
 
 output "web_config" {

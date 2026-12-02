@@ -5,9 +5,10 @@
 #     ラベルが付かない費用（Hosting・Firestore など）はアプリ別には出ないので、プロジェクト全体の予算で見る
 #   - 通知先: Pub/Sub トピック fga-budget-alerts・メール（budget_alert_emails）・課金アカウントの管理者
 #
-# 予算アラートは「通知」だけで、課金は止まらない。共有プロジェクトの課金アカウントを外すと、
-# 同居する全アプリが止まる。止めるなら Pub/Sub を購読して該当アプリの関数だけを止める。
-# 上限そのものは、関数の maxInstances と API のクォータで決める（docs/platform_design.md §3.4）。
+# 予算アラートそのものは「通知」だけで、課金は止まらない。
+# 請求に上限を付けるなら platform/config.json の stop_billing_at_budget を true にする（budget_stop.tf。
+# プロジェクト全体の予算を使い切ったら課金を外す＝同居する全アプリが止まる）。
+# その手前の上限は、関数の maxInstances と API のクォータで決める（docs/platform_design.md §3.5）。
 #
 # 予算の作成には、課金アカウント側の権限（billing.budgets.create）が要る。
 # bootstrap が Terraform SA に roles/billing.costsManager を付ける（付けられない環境は enable_budgets = false）。

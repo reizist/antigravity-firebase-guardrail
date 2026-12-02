@@ -24,12 +24,9 @@ resource "google_artifact_registry_repository" "npm_remote" {
   depends_on = [google_project_service.apis]
 }
 
-# 読み取り：デプロイ SA・アプリのオーナー（ローカル開発で pnpm install するため）
+# 読み取り：アプリのオーナー（ローカル開発で pnpm install するため）。テナントのデプロイ SA は PJ 単位の reader を持つ（modules/app-tenant）
 resource "google_artifact_registry_repository_iam_member" "npm_remote_readers" {
-  for_each = toset(concat(
-    ["serviceAccount:${google_service_account.deployer.email}"],
-    distinct(flatten([for _, app in local.apps : try(app.owners, [])])),
-  ))
+  for_each   = toset(distinct(flatten([for _, app in local.apps : try(app.owners, [])])))
   project    = local.project_id
   location   = google_artifact_registry_repository.npm_remote.location
   repository = google_artifact_registry_repository.npm_remote.name

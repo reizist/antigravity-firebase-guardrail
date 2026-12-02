@@ -7,8 +7,14 @@
 //
 // AI への指示（Skill）だけでは出力のブレをなくせないので、規約から外れた変更を PR の時点で止める。
 // ここで確認するのは「台帳」「担当範囲（firebase.json）」「関数（HTTP 関数の禁止など）」「Security Rules」
-// 「依存」「秘密情報」。文字列と正規表現による簡易チェックで、構文解析はしていない（すり抜けは
-// IAM と Security Rules のレビューで止める前提）。
+// 「依存」「秘密情報」「誰のアプリを変えたか（PR のとき）」。文字列と正規表現による簡易チェックで、
+// 構文解析はしていない。この検査は「うっかり」と AI の出力のブレを止めるためのもので、テナントの境界そのものは
+// IAM が作る（デプロイ SA はテナントごと・借用できる実行 SA は自分のものだけ。docs/platform_design.md §4.3）。
+//
+// PR では、変更したアプリの担当者かどうかも確かめる（下の checkOwnership）:
+//   FGA_PR_ACTORS=<PR を出した人>,<最後に push した人> node platform/policies/check.mjs
+//   台帳の github_maintainers（GitHub のユーザー名）に入っていない人は、そのアプリの apps/<id>/ と
+//   self-service/<id>.yaml を変えられない。比べる台帳は、マージ先（HEAD^1）のもの
 //
 // アプリごとに、どちらのレーンかも判定する（docs/platform_design.md §3.4）:
 //   AUTO_APPROVE_ELIGIBLE    : platform/catalog/self-service/<id>.yaml にある、標準の型のアプリ。
@@ -17,6 +23,7 @@
 //   BLOCKED                  : 規約違反がある（直すまでマージできない）
 // ==============================================================================
 
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +36,7 @@ const RULES_TEMPLATES = [...STANDARD_RULES_TEMPLATES, "custom"];
 const SELF_SERVICE_SECRET_PATTERN = /^(?:slack|google-chat)-webhook-[a-z0-9-]+$/;
 const SELF_SERVICE_EGRESS_PATTERN = /^(?:rss-feeds-https|(?:slack|google-chat)-webhook-[a-z0-9-]+)$/;
 const DEFAULT_DENY_PATTERN = /match\s+\/\{document=\*\*\}\s*\{\s*allow\s+(?:read\s*,\s*write|write\s*,\s*read)\s*:\s*if\s+false\s*;\s*\}/;
+const GITHUB_LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
 const MAX_APPS = 30; // Hosting 36 サイト・Firestore 100 DB の上限の手前で止める（Terraform の max_apps_per_project と同じ値）
 const TEMPLATES_DIR = "platform/rules-templates";
 const SELF_SERVICE_DIR = "platform/catalog/self-service";
@@ -44,6 +52,33 @@ const SECRET_PATTERNS = [
   [/AIza[0-9A-Za-z_-]{35}/, "API キー"],
   [/"private_key_id"\s*:/, "サービスアカウントの鍵"],
 ];
+
+const DEFAULT_MAX_INSTANCES = 3; // 関数 1 つの同時実行数の上限（platform/config.json の max_instances_per_function で変える）
+
+/**
+ * 台帳で省ける項目の既定値。書かなければいちばん安全な側（Tier 0・個人情報なし・標準の Rules）になる。
+ * 必ず書くのは owners と github_maintainers の 2 つだけ（Terraform 側の既定値は modules/app-tenant と main.tf）
+ */
+export function withDefaults(id, app) {
+  const owners = asArray(app?.owners);
+  return {
+    display_name: id,
+    description: "",
+    department: "unknown",
+    tier: 0,
+    data_class: "internal",
+    handles_pii: false,
+    rules_template: STANDARD_RULES_TEMPLATES[0],
+    admins: owners.map(String).filter((o) => o.startsWith("user:")).map((o) => o.slice("user:".length)),
+    ...Object.fromEntries(Object.entries(app ?? {}).filter(([, v]) => v !== null && v !== undefined)),
+  };
+}
+
+/** 止まっているか（台帳の enabled: false か、有効期限切れ）。Terraform（main.tf の stopped_apps）と同じ判定 */
+export function isStopped(app, today) {
+  const expires = String(app?.expires ?? "");
+  return app?.enabled === false || (/^\d{4}-\d{2}-\d{2}$/.test(expires) && expires < today);
+}
 
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 const camel = (id) => id.split("-").map((p, i) => (i === 0 ? p : p[0].toUpperCase() + p.slice(1))).join("");
@@ -102,7 +137,7 @@ function requiresGuard(expr, guards) {
 function loadCatalog(root, report) {
   const apps = {};
   const reviewed = parseYaml(readFileSync(join(root, "platform", "catalog", "apps.yaml"), "utf8"))?.apps ?? {};
-  for (const [id, app] of Object.entries(reviewed)) apps[id] = { app: app ?? {}, selfService: false, at: `platform/catalog/apps.yaml: ${id}` };
+  for (const [id, app] of Object.entries(reviewed)) apps[id] = { app: withDefaults(id, app), selfService: false, at: `platform/catalog/apps.yaml: ${id}` };
 
   const dir = join(root, SELF_SERVICE_DIR);
   for (const name of existsSync(dir) ? readdirSync(dir).sort() : []) {
@@ -116,7 +151,7 @@ function loadCatalog(root, report) {
     } else if (apps[id] !== undefined) {
       report.error(`${at}: ${id} は platform/catalog/apps.yaml にもあります（どちらか一方にしてください）`);
     } else {
-      apps[id] = { app, selfService: true, at };
+      apps[id] = { app: withDefaults(id, app), selfService: true, at };
     }
   }
   return apps;
@@ -148,20 +183,28 @@ function checkCatalog(entries, config, today, report) {
     }
     if (app?.budget_jpy !== undefined && !(Number.isInteger(app.budget_jpy) && app.budget_jpy > 0)) report.error(`${at}: budget_jpy（月額予算・円）は正の整数にしてください`);
     for (const key of ["display_name", "description", "department"]) {
-      if (typeof app?.[key] !== "string" || app[key].trim() === "") report.error(`${at}: ${key} を書いてください`);
+      if (typeof app?.[key] !== "string") report.error(`${at}: ${key} は文字列で書いてください`);
     }
+    if (app?.enabled !== undefined && typeof app.enabled !== "boolean") report.error(`${at}: enabled（false でアプリを止める）は true か false で書いてください`);
     const owners = asArray(app?.owners);
     if (owners.length === 0) report.error(`${at}: owners（オーナー）を 1 人以上書いてください`);
     for (const owner of owners) {
       if (!/^(user|group):[^@\s]+@[^@\s]+$/.test(String(owner))) report.error(`${at}: owners は user:<メール> か group:<メール> の形式にしてください（${owner}）`);
     }
     const admins = asArray(app?.admins);
-    if (admins.length === 0) report.error(`${at}: admins（アプリ内の最初の admin）を 1 人以上書いてください`);
+    if (admins.length === 0) report.error(`${at}: admins（アプリ内の最初の admin）を 1 人以上書いてください（省けるのは、owners に user:<メール> があるときだけ）`);
     for (const admin of admins) {
       if (!/^[^@\s:]+@[^@\s]+$/.test(String(admin))) report.error(`${at}: admins はメールアドレスで書いてください（${admin}）`);
     }
     for (const secret of asArray(app?.secrets ?? [])) {
       if (!/^[a-z][a-z0-9-]*$/.test(String(secret))) report.error(`${at}: secrets の名前は英小文字・数字・ハイフンにしてください（${secret}）`);
+    }
+    // このアプリの apps/<id>/ を変えてよい人（GitHub のユーザー名）。PR のときに確かめる（checkOwnership）
+    const maintainers = asArray(app?.github_maintainers);
+    if (maintainers.length === 0) report.error(`${at}: github_maintainers（このアプリを変更してよい人の GitHub ユーザー名）を 1 人以上書いてください`);
+    for (const login of maintainers) {
+      if (!GITHUB_LOGIN_PATTERN.test(String(login))) report.error(`${at}: github_maintainers は GitHub のユーザー名で書いてください（@ は付けない。${login}）`);
+      if (String(login) === "your-github-login") report.warn(`${at}: github_maintainers が雛形の値（your-github-login）のままです。自分の GitHub ユーザー名に書き換えてください`);
     }
 
     // セルフサービスの台帳に置けるのは、Tier 0・非機密・事前許可済みの通知 Webhook / 公開 RSS のみ
@@ -182,16 +225,18 @@ function checkCatalog(entries, config, today, report) {
       }
     }
 
-    // 有効期限（expires）: 棚卸しの起点。期限切れのアプリは CI を通さない
-    const expires = String(app?.expires ?? "");
-    const date = new Date(`${expires}T00:00:00Z`);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(expires) || Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== expires) {
-      report.error(`${at}: expires（有効期限）を YYYY-MM-DD で書いてください`);
-    } else if (expires < today) {
-      report.error(`${at}: 有効期限（${expires}）を過ぎています。延長するか、アプリを停止してください`);
-    } else if ((date.getTime() - new Date(`${today}T00:00:00Z`).getTime()) / 86_400_000 > 366) {
-      report.warn(`${at}: 有効期限（${expires}）が 1 年より先です。棚卸しのために、1 年以内を勧めます`);
+    // 有効期限（expires）: 書くと、期限を過ぎたアプリを基盤が自動で止める（enabled: false と同じ）。
+    // 違反にはしない（1 つのアプリの期限切れで、ほかのアプリの CI まで止めないため）
+    if (app?.expires !== undefined) {
+      const expires = String(app.expires);
+      const date = new Date(`${expires}T00:00:00Z`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(expires) || Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== expires) {
+        report.error(`${at}: expires（有効期限）は YYYY-MM-DD で書いてください`);
+      } else if (expires < today) {
+        report.warn(`${at}: 有効期限（${expires}）を過ぎたので、このアプリは止まっています。続けるなら expires を延ばしてください`);
+      }
     }
+    if (app?.enabled === false) report.warn(`${at}: enabled: false のため、このアプリは止まっています（画面・データベース・関数）`);
   }
 }
 
@@ -221,6 +266,15 @@ function checkFirebaseJson(appId, appDir, config, app, report, rel) {
   for (const functions of asArray(fb.functions)) {
     if (functions.codebase !== appId) report.error(`${at}: functions.codebase は ${appId} にしてください（他のアプリの関数を消さないため）`);
   }
+  // predeploy / postdeploy は、デプロイのジョブ（デプロイ SA の認証情報がある）で任意のコマンドを動かせてしまう。
+  // ビルドは、認証情報のない別のジョブで先に済ませる（.github/workflows/deploy.yml の app-build）
+  for (const [section, value] of Object.entries(fb)) {
+    for (const item of asArray(value)) {
+      if (item !== null && typeof item === "object" && (item.predeploy !== undefined || item.postdeploy !== undefined)) {
+        report.error(`${at}: ${section} に predeploy / postdeploy は書けません（ビルドは pnpm build で行い、デプロイのジョブではコマンドを実行しない）`);
+      }
+    }
+  }
   for (const key of ["storage", "database", "dataconnect", "apphosting", "extensions", "remoteconfig"]) {
     if (fb[key] !== undefined) report.error(`${at}: ${key} は Tier 0 / 1 の共有プロジェクトでは使えません（エンジニア組織に相談してください）`);
   }
@@ -234,7 +288,7 @@ function checkFirebaseJson(appId, appDir, config, app, report, rel) {
   }
 }
 
-function checkFunctions(appId, appDir, tier, allowed, report, rel) {
+function checkFunctions(appId, appDir, tier, allowed, config, report, rel) {
   const dir = join(appDir, "functions");
   if (!existsSync(dir)) return;
 
@@ -280,6 +334,15 @@ function checkFunctions(appId, appDir, tier, allowed, report, rel) {
     if (!new RegExp(`\\b${option}\\b`).test(code)) report.error(`${rel(entry)}: 全関数に ${option} を指定してください（共通の設定オブジェクトにまとめる）`);
   }
   const allCode = listFiles(join(dir, "src")).map((f) => stripComments(readFileSync(f, "utf8"))).join("\n");
+  // 費用の上限：関数 1 つが同時に動かせる数を、数値で直接書く（変数や式にすると、ここで上限を確かめられない）
+  const cap = Number.isInteger(config.max_instances_per_function) ? config.max_instances_per_function : DEFAULT_MAX_INSTANCES;
+  const literals = [...allCode.matchAll(/\bmaxInstances\s*:\s*(\d+)\s*(?=[,}\n])/g)].map((m) => Number(m[1]));
+  if (literals.length !== (allCode.match(/\bmaxInstances\b/g) ?? []).length) {
+    report.error(`${rel(dir)}: maxInstances は数値で直接書いてください（例: maxInstances: 1。上限は ${cap}）`);
+  }
+  for (const n of literals) {
+    if (n < 1 || n > cap) report.error(`${rel(dir)}: maxInstances は 1〜${cap} にしてください（${n}）。費用の上限を決める値なので、増やすときはエンジニア組織に相談してください`);
+  }
   if (!allCode.includes(`app-\${APP_ID}@`) && !allCode.includes(`app-${appId}@`)) {
     report.error(`${rel(dir)}: 実行 SA は app-${appId}@<project>.iam.gserviceaccount.com を、メールアドレスをすべて書いて指定してください`);
   }
@@ -378,9 +441,93 @@ function checkAppFiles(appId, appDir, allowed, report, rel) {
   if (existsSync(webPkg)) checkAllowedDependencies(webPkg, readJson(webPkg), allowed, report, rel);
 }
 
+// ---- レビュー担当（CODEOWNERS）と、アプリの担当者 -----------------------------------
+
+/**
+ * レビューする台帳（apps.yaml）にある、独自の Rules を持つアプリは、firestore.rules の変更に
+ * エンジニア組織のレビューが要る。CODEOWNERS はパス単位でしか指定できないので、アプリごとの行があるかを確かめる
+ * （セルフサービスのアプリの firestore.rules は、静的検査を通ればレビューなしで反映する。§3.4）
+ */
+function checkCodeowners(root, entries, report) {
+  const reviewed = Object.entries(entries).filter(([, e]) => !e.selfService && e.app?.rules_template === "custom").map(([id]) => id);
+  if (reviewed.length === 0) return;
+  const path = join(root, ".github", "CODEOWNERS");
+  if (!existsSync(path)) return report.error(`.github/CODEOWNERS がありません（apps.yaml のアプリの firestore.rules に、エンジニア組織のレビューを必須にできない）`);
+  const lines = readFileSync(path, "utf8").split("\n").map((l) => l.replace(/#.*$/, "").trim().split(/\s+/)).filter((l) => l[0] !== "");
+  for (const id of reviewed) {
+    // 後ろの行が優先される。このアプリの firestore.rules に当たる最後の行に、所有者がいること
+    const last = lines.filter(([pattern]) => [`/apps/${id}/firestore.rules`, "/apps/*/firestore.rules", `/apps/${id}/`].includes(pattern)).at(-1);
+    if (last === undefined || last.length < 2) {
+      report.error(`.github/CODEOWNERS: ${id} は apps.yaml のアプリなので、独自の Rules の変更にレビューが要ります。次の行を足してください: /apps/${id}/firestore.rules  <エンジニア組織のチーム>`);
+    }
+  }
+}
+
+/**
+ * PR が変えたアプリの担当者かどうか。
+ *   actors      : PR を出した人と、最後に push した人（GitHub のユーザー名）
+ *   files       : PR が変えたファイル
+ *   baseEntries : マージ先の台帳（PR の中で自分を担当者に足しても、効かないようにする）
+ * エンジニア組織（platform/config.json の platform_maintainers）は、どのアプリも変えられる。
+ * 台帳にまだないアプリ（新規）は、誰でも作れる。
+ */
+export function checkOwnership({ actors, files, baseEntries, platformMaintainers = [] }) {
+  const lower = (list) => list.map((v) => String(v).toLowerCase());
+  const platform = new Set(lower(platformMaintainers));
+  const outsiders = [...new Set(lower(actors).filter((a) => a !== ""))].filter((a) => !platform.has(a));
+  const errors = [];
+  if (outsiders.length === 0) return errors;
+
+  const touched = new Set();
+  for (const file of files) {
+    // エンジニア組織のレビューが必ず入るファイル（CODEOWNERS）は、ここでは確かめない
+    if (/^apps\/[^/]+\/(?:[^/]+\/package\.json|storage\.rules)$/.test(file)) continue;
+    const id = /^apps\/([^/]+)\//.exec(file)?.[1] ?? /^platform\/catalog\/self-service\/([^/]+)\.yaml$/.exec(file)?.[1];
+    if (id !== undefined) touched.add(id);
+  }
+  for (const id of [...touched].sort()) {
+    const entry = baseEntries[id];
+    if (entry === undefined) continue; // 新しいアプリ
+    const maintainers = new Set(lower(asArray(entry.app?.github_maintainers)));
+    const denied = outsiders.filter((a) => !maintainers.has(a));
+    if (denied.length > 0) {
+      errors.push(`${id}: ${denied.join(", ")} はこのアプリの担当者（台帳の github_maintainers）ではないため、apps/${id}/ と台帳を変更できません。担当者に依頼するか、担当者に加えてもらってください（担当者の変更は、今の担当者かエンジニア組織が行う）`);
+    }
+  }
+  return errors;
+}
+
+/** Git から、PR が変えたファイルとマージ先の台帳を読む（PR のマージコミットでは HEAD^1 がマージ先） */
+function loadChange(root, base) {
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const files = git("diff", "--name-only", base, "HEAD").split("\n").filter(Boolean);
+  const baseEntries = {};
+  const show = (path) => {
+    try {
+      return git("show", `${base}:${path}`);
+    } catch {
+      return null;
+    }
+  };
+  const reviewed = show("platform/catalog/apps.yaml");
+  for (const [id, app] of Object.entries((reviewed === null ? null : parseYaml(reviewed)?.apps) ?? {})) baseEntries[id] = { app: app ?? {} };
+  let names = [];
+  try {
+    names = git("ls-tree", "--name-only", base, `${SELF_SERVICE_DIR}/`).split("\n").filter((n) => n.endsWith(".yaml"));
+  } catch {
+    names = [];
+  }
+  for (const name of names) {
+    const text = show(name);
+    const app = text === null ? null : parseYaml(text);
+    if (app !== null && typeof app === "object") baseEntries[basename(name, ".yaml")] ??= { app };
+  }
+  return { files, baseEntries };
+}
+
 // ---- 全体 ---------------------------------------------------------------------
 
-export function checkRepo(root, { today = new Date().toISOString().slice(0, 10) } = {}) {
+export function checkRepo(root, { today = new Date().toISOString().slice(0, 10), change } = {}) {
   const errors = [];
   const warnings = [];
   const report = { error: (m) => errors.push(m), warn: (m) => warnings.push(m), review: () => {} };
@@ -397,6 +544,10 @@ export function checkRepo(root, { today = new Date().toISOString().slice(0, 10) 
 
   const entries = loadCatalog(root, report);
   checkCatalog(entries, config, today, report);
+  checkCodeowners(root, entries, report);
+  if (change !== undefined) {
+    for (const e of checkOwnership({ ...change, platformMaintainers: asArray(config.platform_maintainers ?? []) })) report.error(e);
+  }
   const allowed = new Set(readJson(join(root, "platform", "policies", "allowed-dependencies.json")).allowed);
 
   // 標準の Rules テンプレート（社内ドメインが platform/config.json と合っているか、緩められていないか）
@@ -433,7 +584,7 @@ export function checkRepo(root, { today = new Date().toISOString().slice(0, 10) 
       review: (m) => (entry.selfService ? report.error(`${m}。self-service/ のアプリではできません（platform/catalog/apps.yaml に登録する）`) : reasons.get(appId).push(m)),
     };
     checkFirebaseJson(appId, appDir, config, entry.app, appReport, rel);
-    checkFunctions(appId, appDir, entry.app.tier, allowed, appReport, rel);
+    checkFunctions(appId, appDir, entry.app.tier, allowed, config, appReport, rel);
     checkAppRules(root, appDir, config, entry.app, appReport, rel);
     checkAppFiles(appId, appDir, allowed, appReport, rel);
   }
@@ -496,7 +647,17 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const args = process.argv.slice(2);
   const values = (flag) => args.flatMap((a, i) => (a === flag && args[i + 1] !== undefined ? [args[i + 1]] : []));
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-  const result = checkRepo(root);
+  // --state <id>: そのアプリが動いているか（running / stopped）だけを出す。デプロイのスクリプトが、止めたアプリを飛ばすのに使う
+  const [stateOf] = values("--state");
+  if (stateOf !== undefined) {
+    const entry = loadCatalog(root, { error: () => {} })[stateOf];
+    console.log(entry !== undefined && isStopped(entry.app, new Date().toISOString().slice(0, 10)) ? "stopped" : "running");
+    process.exit(0);
+  }
+  // PR のとき（CI が FGA_PR_ACTORS を渡す）は、変更したアプリの担当者かどうかも確かめる
+  const actors = (process.env.FGA_PR_ACTORS ?? "").split(",").map((a) => a.trim()).filter(Boolean);
+  const change = actors.length > 0 ? { actors, ...loadChange(root, process.env.FGA_BASE_REF || "HEAD^1") } : undefined;
+  const result = checkRepo(root, { change });
   const { errors, warnings, apps = [], lanes, verdict } = result;
   const only = values("--app");
 

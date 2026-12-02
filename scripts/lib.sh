@@ -42,6 +42,27 @@ use_gcloud_token_for_terraform() {
   fi
 }
 
+# デプロイ SA の認証情報のファイルを決めて表示する
+#   $1: 上書き用の環境変数の値（FGA_DEPLOYER_ADC など） / $2: ローカルのなりすまし ADC を置く gcloud の設定ディレクトリ名
+#   優先順: 上書き > CI（google-github-actions/auth）が用意したもの > ローカルのなりすまし ADC
+deployer_credentials() {
+  local file
+  if [[ -n "${1:-}" ]]; then
+    file="$1"
+  elif [[ -n "${GITHUB_ACTIONS:-}" && -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]]; then
+    file="$GOOGLE_APPLICATION_CREDENTIALS"
+  else
+    file="$HOME/.config/$2/application_default_credentials.json"
+  fi
+  [[ -f "$file" ]] || { echo "ERROR: デプロイ SA の認証情報がありません: $file" >&2; return 1; }
+  echo "$file"
+}
+
+# app id の形式（台帳・Terraform・CI と同じ規則）
+require_app_id() {
+  [[ "$1" =~ ^[a-z][a-z0-9-]{2,18}[a-z0-9]$ ]] || { echo "ERROR: app id の形式が違います: $1" >&2; exit 1; }
+}
+
 confirm() {
   local answer
   read -r -p "$1 [y/N] " answer

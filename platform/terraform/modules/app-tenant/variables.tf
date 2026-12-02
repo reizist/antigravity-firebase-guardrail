@@ -23,6 +23,12 @@ variable "app" {
   type        = any
 }
 
+variable "enabled" {
+  description = "false にすると、このテナントを止める（画面を無効・Security Rules を全拒否・実行 SA を無効。データは消さない）"
+  type        = bool
+  default     = true
+}
+
 variable "site_prefix" {
   description = "Hosting サイト ID の接頭辞"
   type        = string
@@ -43,9 +49,31 @@ variable "rules_templates_dir" {
   type        = string
 }
 
-variable "deployer_email" {
-  description = "アプリのデプロイ SA（fga-deployer）"
+variable "github_principal_prefix" {
+  description = "GitHub Actions の principalSet の先頭（principalSet://.../attribute.repo_ref_env/<repo>:<ref>）。この後ろに :app-<id> を付けたジョブだけが、このテナントのデプロイ SA を借用できる"
   type        = string
+}
+
+variable "deployer_extras_role" {
+  description = "デプロイ SA に追加で付けるカスタムロール（fgaDeployerExtras）の ID"
+  type        = string
+}
+
+variable "deployer_impersonators" {
+  description = "デプロイ SA にローカルからなりすませるメンバー（エンジニア組織。CI を使う前の初回デプロイ用）"
+  type        = list(string)
+  default     = []
+}
+
+variable "build_service_accounts" {
+  description = "firebase-tools が関数のデプロイ時に actAs を確認する既定 SA（Compute Engine の既定 SA＝ビルド用、App Engine の既定 SA＝確認だけ）"
+  type        = list(string)
+}
+
+variable "log_retention_days" {
+  description = "アプリのログバケットの保持日数"
+  type        = number
+  default     = 30
 }
 
 variable "labels" {

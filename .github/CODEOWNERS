@@ -13,8 +13,15 @@
 /platform/                  @reizist
 # 所有者を書かない行は、上の行の指定を外す（セルフサービスの台帳はレビュー不要。README だけはレビューする）
 /platform/catalog/self-service/*.yaml
+# apps/<app>/** に所有者は書かない（アプリの担当者が自分たちでマージする）。
+# 「誰がどのアプリを変えてよいか」は、台帳の github_maintainers を CI のポリシーチェックが確かめる
+# （CODEOWNERS は GitHub のチーム単位でしか分けられないため。docs/platform_design.md §5）
+#
 # apps/*/firestore.rules は check.mjs が isInternal()＋デフォルト拒否を厳格検査するため、
-# セルフサービスアプリの Rules 更新は自動反映を許可する（apps.yaml 側のアプリは deploy.yml の platform 承認が必須）
+# セルフサービスアプリの Rules 更新は自動反映を許可する。
+# レビューする台帳（platform/catalog/apps.yaml）の rules_template: custom のアプリは、ここに 1 行ずつ足す
+# （足し忘れると、CI のポリシーチェックが止める）
+#   /apps/<app id>/firestore.rules  @reizist
 /apps/*/storage.rules       @reizist
 /scripts/                   @reizist
 /.github/                   @reizist
