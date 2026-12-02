@@ -1,0 +1,10 @@
+{
+  "name": "fga-budget-stop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "予算を使い切ったら共有プロジェクトの課金を止める関数（依存なし）",
+  "main": "index.js",
+  "engines": {
+    "node": "22"
+  }
+}

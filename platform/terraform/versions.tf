@@ -10,5 +10,10 @@ terraform {
       source  = "hashicorp/google-beta"
       version = "~> 6.0"
     }
+    # 予算を使い切ったら課金を止める関数のソースを zip にする（budget_stop.tf）
+    archive = {
+      source  = "hashicorp/archive"
+      version = "~> 2.0"
+    }
   }
 }
