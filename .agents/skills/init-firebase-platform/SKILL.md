@@ -9,7 +9,8 @@ description: Firebase のガバナンス付き共有プロジェクト（ガー�
 
 - 共有 GCP プロジェクト（Firebase）と、Terraform 用サービスアカウント・tfstate バケット
 - GitHub Actions からの鍵なし認証（Workload Identity Federation）
-- 最小権限のデプロイ SA（`fga-deployer`。Security Rules の反映・DB の作成・IAM の変更・シークレットの読み取りはできない）
+- 最小権限のデプロイ SA：テナントごとの `deploy-<app>`（関数・インデックス。借用できる実行 SA は自分の `app-<app>` だけ）と、共有の `fga-hosting`（画面。アプリのコードを実行しないジョブだけが使う）。どちらも、Security Rules の反映・DB の作成・IAM の変更・シークレットの読み取りはできない
+- SA の借用を「リポジトリ × ブランチ × GitHub Environment」で絞る設定（アプリのコードが動くジョブから、`terraform-sa` や他のアプリの SA に届かない。[docs/platform_design.md §4.3](../../../docs/platform_design.md)）
 - Artifact Registry の npm リモートリポジトリ、Functions のイメージ置き場（削除ポリシーつき）
 - 予算アラート（プロジェクト全体とアプリ別。Pub/Sub とメールに通知）と、Firestore のデータベース作成の監査アラート
 - 台帳 `platform/catalog/apps.yaml` に載っているアプリのテナント（Hosting サイト・Firestore DB・制限付き API キー・実行 SA・シークレットの入れ物・Security Rules・最初の admin）
@@ -22,7 +23,7 @@ description: Firebase のガバナンス付き共有プロジェクト（ガー�
 - **`destroy` と、`google_project` の削除を含む plan は、明示的に頼まれない限り実行しない**。plan に削除（`-` や `destroy`）が出たら、止まって理由を説明する
 - **秘密情報を commit しない・画面に出さない**：`*.tfvars`・`*.tfstate`・OAuth クライアントシークレット・Webhook URL・サービスアカウントの鍵。サービスアカウントの鍵は発行しない（認証は WIF とサービスアカウントの借用で行う）
 - **予算アラートと監査アラートは、既定のまま作る**。外すのは、課金アカウントの権限をもらえないなどの理由を依頼者が理解し、はっきり同意したときだけ（`platform/config.json` の `enable_budgets` / `enable_db_audit_alerts` を `false` にする）
-- **最小権限を崩さない**：デプロイ SA に `firebaserules.*` の反映権限・`roles/editor`・`roles/owner`・プロジェクト IAM の変更権限を足さない。権限エラーが出たら、まず [docs/platform_design.md §9](../../../docs/platform_design.md) の既知の対処に当たる。ロールを足すのは、原因を説明して承認を得てから
+- **最小権限を崩さない**：デプロイ SA に `firebaserules.*` の反映権限・`roles/editor`・`roles/owner`・プロジェクト IAM の変更権限を足さない。`deploy-<app>` に、他のアプリの実行 SA の `serviceAccountUser` や `firebasehosting.*` を足さない。SA の借用の条件（`github_wif.tf` の `attribute.repo_ref_env`）を、ブランチだけの条件に戻さない。権限エラーが出たら、まず [docs/platform_design.md §9](../../../docs/platform_design.md) の既知の対処に当たる。ロールを足すのは、原因を説明して承認を得てから
 - **サプライチェーン対策の設定を緩めない**：`pnpm-workspace.yaml` の `minimumReleaseAge`・`trustPolicy`・`blockExoticSubdeps`・`strictDepBuilds`・`allowBuilds`
 - パッケージ管理は pnpm だけ（`npm` / `npx` / `yarn` を使わない）
 
@@ -53,7 +54,7 @@ description: Firebase のガバナンス付き共有プロジェクト（ガー�
 | `budget_alert_emails` | 予算アラートを受け取るメールアドレス（例: `["platform-team@example.com"]`。空でも、課金アカウントの管理者と Pub/Sub には通知される） |
 | `security_alert_emails` | データベース作成の監査アラートを受け取るメールアドレス（情シス・基盤チーム。**空だと Pub/Sub にしか届かないので、必ず 1 つは入れてもらう**） |
 
-予算アラートは **通知だけで、課金は止まらない** ことを依頼者に伝える。共有プロジェクトの課金アカウントを外すと、同居する全アプリが止まる。上限そのものは、関数の `maxInstances` と API のクォータ（Vertex AI・Firestore）で決めるので、クォータを確かめるよう勧める。止める仕組みを足すなら、Pub/Sub トピック `fga-budget-alerts` を購読して、該当アプリの関数だけを止める形にする。
+予算アラートそのものは **通知だけで、課金は止まらない** ことを依頼者に伝え、**請求に上限を付けるか**を聞く。付けるなら `"stop_billing_at_budget": true` を書く（プロジェクト全体の実績が `project_budget_jpy` に達すると、関数 `fga-budget-stop` が課金アカウントを外す）。このとき **同居する全アプリが止まること**、課金データの遅れで予算を少し超えることがあること、再開には課金アカウントの付け直しが要ることを伝え、同意を得てから設定する。その手前の上限は、関数の `maxInstances`（上限は `max_instances_per_function`。既定 3）と API のクォータ（Vertex AI・Firestore）で決めるので、クォータを確かめるよう勧める。
 
 あわせて、次を同じ値にそろえる。
 
@@ -117,9 +118,10 @@ Google ログイン用の OAuth クライアントは API から作れないの�
 [docs/runbook.md](../../../docs/runbook.md) §6 のとおり。`gh` で行う場合も、実行前に内容を見せる。
 
 1. リポジトリの変数 `GCP_WIF_PROVIDER` に、手順 2 で控えた値を登録する（登録するまで、デプロイのワークフローは何もしない）
-2. Environment `platform` を作り、Required reviewers にエンジニア組織を入れる（Terraform の apply は、plan を見た人が承認するまで実行されない。セルフサービスのアプリのテナントの払い出しだけは、承認なしで進む）。private リポジトリでは、GitHub のプランによって Required reviewers を設定できない。設定できないなら、その旨を依頼者に伝える（PR のレビューだけが歯止めになる）
-3. `main` のブランチ保護：PR を必須にし、「Require review from Code Owners」と `CI` ワークフローの成功を必須にする
-4. ここまでの変更（`platform/config.json` など）を作業ブランチに commit し、PR を出す。`*.tfvars` と state が含まれていないことを確かめる
+2. Environment `platform` を作り、Required reviewers にエンジニア組織を入れる（ほかの Environment `platform-auto`・`hosting`・`app-<app>` は作らなくてよい。最初の実行で自動で作られる。Terraform の apply は、plan を見た人が承認するまで実行されない。セルフサービスのアプリのテナントの払い出しだけは、承認なしで進む）。private リポジトリでは、GitHub のプランによって Required reviewers を設定できない。設定できないなら、その旨を依頼者に伝える（PR のレビューだけが歯止めになる）
+3. `main` のブランチ保護：PR を必須にし、「Require review from Code Owners」と `CI` ワークフローの成功を必須にする（CI の成功を必須にしないと、他人のアプリを変える PR を止める担当者の検査が効かない）
+4. `platform/config.json` の `platform_maintainers` にエンジニア組織の GitHub ユーザー名を、`platform/catalog/self-service/news-watcher.yaml` の `github_maintainers` に news-watcher を変更してよい人の GitHub ユーザー名を入れる
+5. ここまでの変更（`platform/config.json` など）を作業ブランチに commit し、PR を出す。`*.tfvars` と state が含まれていないことを確かめる
 
 ### 6. 最初のアプリ（news-watcher）で確かめる
 
@@ -132,9 +134,15 @@ Google ログイン用の OAuth クライアントは API から作れないの�
 2. デプロイする（★）。CI を設定済みなら `main` へのマージで動く。ローカルから行うなら、`deployer_impersonators` に入っている人がデプロイ SA になりすます
 
    ```bash
-   CLOUDSDK_CONFIG=~/.config/gcloud-fga-deployer gcloud auth application-default login \
-     --impersonate-service-account=fga-deployer@<project_id>.iam.gserviceaccount.com
-   pnpm build && ./scripts/deploy_app.sh news-watcher
+   pnpm build
+   # 関数・インデックス（テナントのデプロイ SA）
+   CLOUDSDK_CONFIG=~/.config/gcloud-fga-deploy-news-watcher gcloud auth application-default login \
+     --impersonate-service-account=deploy-news-watcher@<project_id>.iam.gserviceaccount.com
+   ./scripts/deploy_app.sh news-watcher
+   # 画面（Hosting のデプロイ SA）
+   CLOUDSDK_CONFIG=~/.config/gcloud-fga-hosting gcloud auth application-default login \
+     --impersonate-service-account=fga-hosting@<project_id>.iam.gserviceaccount.com
+   ./scripts/deploy_hosting.sh news-watcher
    ```
 
    - なりすましのログインはブラウザでの認証が要るので、依頼者に実行してもらう

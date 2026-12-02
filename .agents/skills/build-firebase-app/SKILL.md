@@ -13,7 +13,7 @@ description: 共有 Firebase 基盤の規約に沿って社内アプリを新規
 
 - 実装前に個人情報・社外秘・外部送信・TTL を確認し、機密データは Tier 1/2 へ誘導する
 - Tier 0 標準アプリは事前承認済み `rules_template` と `ttl_collections` を優先し、HTTP 関数を作らない
-- 実行 SA は完全なメールアドレス表記、`maxInstances` と `labels: { app: "<app>" }` を必須とする
+- 実行 SA は完全なメールアドレス表記、`maxInstances`（数値で直接書く。上限は `platform/config.json` の `max_instances_per_function`、既定 3）と `labels: { app: "<app>" }` を必須とする
 - 検証は `firebase emulators:exec --project demo-<app>` と `pnpm policy` で行い、ローカル本番デプロイしない
 
 このほかに、必ず守ること：
@@ -47,7 +47,7 @@ description: 共有 Firebase 基盤の規約に沿って社内アプリを新規
 | 1 | **個人情報**（氏名・連絡先・顧客の一覧）、**未公開の財務情報**、**契約書などの社外秘**をデータベースに保存するか | `handles_pii`・`data_class` |
 | 2 | **外部のサービスへデータを送るか**（Slack・Google Chat への投稿、外部の API、RSS などの取得） | `external_egress`・`secrets` |
 | 3 | **データをいつまで残すか**（一時的なデータは何日で消してよいか。迷ったら 90 日以内） | `ttl_collections` |
-| 4 | **アプリをいつまで使うか**（棚卸しの期限。迷ったら 3〜6 か月後。延長できる） | `expires` |
+| 4 | **アプリをいつまで使うか**（決まっていれば書く。期限を過ぎるとアプリが自動で止まる。延長できる。決まっていなければ書かない） | `expires`（任意） |
 
 **レーンの判断**
 
@@ -71,7 +71,7 @@ description: 共有 Firebase 基盤の規約に沿って社内アプリを新規
 
 ### 2. 台帳に登録する
 
-**セルフサービス**：`platform/catalog/self-service/<app>.yaml` を新しく作る（ファイル名が app id になる）。
+**セルフサービス**：`platform/catalog/self-service/<app>.yaml` を新しく作る（ファイル名が app id になる）。必ず書くのは `owners` と `github_maintainers` の 2 つで、ほかは省くと安全な側の既定値（Tier 0・`internal`・個人情報なし・`internal-team-collab`）になる。確かめた内容が既定値と違うものと、読む人に伝えたいもの（`display_name`・`description`）は書く。
 
 ```yaml
 display_name: <表示名>
@@ -86,6 +86,8 @@ owners:
   - user:<オーナーのメール>              # 社内ドメインのアドレス。グループなら group:<メール>
 admins:
   - <最初の管理者のメール>
+github_maintainers:
+  - <このアプリを変更してよい人の GitHub ユーザー名>   # @ は付けない。依頼者に聞く
 expires: "YYYY-MM-DD"
 ```
 
@@ -106,6 +108,8 @@ expires: "YYYY-MM-DD"
       - group:fga-<app>-owners@<社内ドメイン>   # なければ user:<メール>
     admins:
       - <最初の管理者のメール>
+    github_maintainers:
+      - <このアプリを変更してよい人の GitHub ユーザー名>
     expires: "YYYY-MM-DD"
     secrets: [slack-webhook-general]     # Webhook などが要るときだけ。なければ []
 ```
@@ -150,9 +154,13 @@ pnpm exec firebase emulators:exec --project demo-<app> "<テストのコマン�
    - 何をするアプリか、誰が使うか、扱うデータ（手順 1 の 4 点の答え）
    - 手元で確かめたこと（エミュレータで操作した内容、テストの結果）
    - 依存を足したなら、その理由
-   - エンジニア確認のレーンなら、**見てほしい差分**：`platform/catalog/apps.yaml`（台帳）と `apps/<app>/firestore.rules`（アクセス制御）。この 2 つは CODEOWNERS でレビューが必須
+   - エンジニア確認のレーンなら、**見てほしい差分**：`platform/catalog/apps.yaml`（台帳）と `apps/<app>/firestore.rules`（アクセス制御）。独自の Rules を書くなら、`.github/CODEOWNERS` に `/apps/<app>/firestore.rules` の行を足してもらう（エンジニア組織に依頼する。`pnpm policy` が指摘する）
 4. PR には、CI がデータの取り扱いの注意と判定（`AUTO_APPROVE_ELIGIBLE` / `ENGINEER_REVIEW_REQUIRED` / `BLOCKED`）をコメントする。`BLOCKED` なら、書かれた違反を直す
 5. マージされると、CI が基盤への反映とアプリのデプロイを行う。セルフサービスのアプリは承認なしで進み、エンジニア確認のアプリは、エンジニア組織が反映の内容を承認してから進む。URL は `https://<site_prefix>-<app>.web.app`
+
+変更できるのは、台帳の `github_maintainers` に依頼者がいるアプリだけ（新しいアプリは誰でも作れる）。CI が「このアプリの担当者ではない」と止めたら、そのアプリの担当者に依頼するか、担当者に加えてもらう。他のアプリのファイルを一緒に直さない。
+
+デプロイの後、関数のログは、オーナー（台帳の `owners`）が Logs Explorer でログバケット `app-<app>` のビュー `owners` を選ぶと読める（[docs/runbook.md](../../../docs/runbook.md) §8）。
 
 シークレット（Webhook URL など）が要るアプリは、払い出された入れ物 `<APP>_<名前>` に、オーナーが値を登録する必要があると伝える（[docs/runbook.md](../../../docs/runbook.md) §5）。
 

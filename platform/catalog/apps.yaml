@@ -1,6 +1,10 @@
 # ==============================================================================
 # アプリ台帳（エンジニア組織がレビューするアプリ。変更は CODEOWNERS でレビュー必須）
 #
+# rules_template: custom のアプリをここに足すときは、.github/CODEOWNERS に
+#   /apps/<id>/firestore.rules  <エンジニア組織のチーム>
+# の行も足す（独自の Rules の変更にレビューを必須にする。なければ CI のポリシーチェックが止める）
+#
 # 台帳は 2 か所ある（docs/platform_design.md §3.4）:
 #   このファイル                  : Tier 1（個人情報あり）・Webhook 以外の外部 API キー・事前許可外の外部送信・
 #                                   生の fetch() を含むアプリ。PR でエンジニア組織がレビューし、反映前にも承認する
@@ -11,21 +15,26 @@
 # ここに 1 件追加する PR がマージされると、platform の Terraform が
 # 共有プロジェクト内に「テナント」を払い出す：
 #   Hosting サイト fga-<id> / Firestore DB <id> / Web アプリ登録と制限付き API キー /
-#   実行 SA app-<id>@ / シークレットの入れ物 <ID>_<NAME>（英大文字・アンダースコア。例: NEWS_WATCHER_SLACK_WEBHOOK_GENERAL） /
+#   実行 SA app-<id>@ / デプロイ SA deploy-<id>@ / ログバケット app-<id> / シークレットの入れ物 <ID>_<NAME>（英大文字・アンダースコア。例: NEWS_WATCHER_SLACK_WEBHOOK_GENERAL） /
 #   Security Rules / TTL
 #
+# 必ず書くのは owners と github_maintainers の 2 つ。ほかは省くと（）の既定値になる
 # キー（app id）  : 英小文字・数字・ハイフン、4〜20 文字
-# tier            : 0 = セルフサービス / 1 = 軽いレビュー（Tier 2 は専用 PJ に切り出すので、ここには載せない）
-# data_class      : public | internal | confidential（Tier 0 は internal まで）
-# handles_pii     : 個人情報・顧客データを扱うか（Tier 0 は false だけ）
+# tier            : 0 = セルフサービス / 1 = 軽いレビュー（Tier 2 は専用 PJ に切り出すので、ここには載せない）（0）
+# data_class      : public | internal | confidential（Tier 0 は internal まで）（internal）
+# handles_pii     : 個人情報・顧客データを扱うか（Tier 0 は false だけ）（false）
 # rules_template  : internal-team-collab | internal-author-only（platform/rules-templates/ の標準テンプレート）
-#                   | custom（apps/<id>/firestore.rules を書く）
+#                   | custom（apps/<id>/firestore.rules を書く）（internal-team-collab）
+# enabled         : false にすると、このアプリを止める（画面・データベース・関数。データは消えない）（true）
 # external_egress : 外部への送信先の名前（なければ []）
 # ttl_collections : （任意）期限を過ぎたドキュメントを自動で消すコレクション（フィールド expiresAt に期限を入れる）
 # budget_jpy      : （任意）ラベル app=<id> 単位の月額予算（円）。超えそうになると通知する
 # owners          : アプリのオーナー（IAM メンバー形式）。Google グループ fga-<id>-owners@ を推奨（検証なら user:alice@example.com でもよい）
-# admins          : アプリ内の最初の admin（Firestore の members/{email} に role=admin で登録される）
-# expires         : 有効期限（YYYY-MM-DD）。期限を過ぎると CI のポリシーチェックが失敗する（延長するか、アプリを停止する）
+# admins          : アプリ内の最初の admin（Firestore の members/{email} に role=admin で登録される）（owners のうち user:<メール>）
+# github_maintainers : このアプリの apps/<id>/ を変更してよい人（GitHub のユーザー名。@ は付けない）。
+#                   PR を出した人・push した人がここに入っていないと、CI のポリシーチェックが止める
+#                   （エンジニア組織＝platform/config.json の platform_maintainers は、どのアプリも変更できる）
+# expires         : （任意）有効期限（YYYY-MM-DD）。期限を過ぎると、アプリが自動で止まる（続けるなら延ばす）
 # secrets         : 必要なシークレットの名前（値はオーナーが登録する。Terraform は入れ物だけを作る）
 # ==============================================================================
 

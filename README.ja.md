@@ -58,14 +58,17 @@ flowchart LR
 |---|---|---|
 | **レビュー待ちの列を作らない 2 つのレーン** | アプリを作るたびにエンジニアの承認を待つこと。非機密の Tier 0 で、標準 Rules テンプレート（または厳格な静的検査を通過した社内限定 `firestore.rules`）を使い、シークレットは通知用 Webhook のみ・外部送信は事前許可済み（公開 RSS / 通知 Webhook、`safeFetch` 経由）のみに収まるアプリ（見本の `news-watcher` を含む）は `platform/catalog/self-service/` に登録し、レビューも承認もなしでデータベースまで払い出す。例外（Tier 1・Webhook 以外の外部 API キー・未許可外部送信・生の `fetch()`）だけ `apps.yaml` でエンジニアがレビューする | `pnpm policy`（レーンの判定。PR にコメント）、`plan-guard.mjs`（plan がそのアプリのテナントだけのときに限り自動で反映）、CODEOWNERS |
 | **コードを書く前のデータの確認** | 個人情報・社外秘が、セルフサービスのデータベースに入ること | Skill（個人情報・外部への送信・保持期間を聞く）＋ `pnpm policy`（Tier 0 の `handles_pii: true`・`confidential` を止め、`safeFetch` を通さない `fetch()` を見つける）＋ PR のチェックリスト |
-| **予算アラートと、データベース作成のアラート** | 費用の暴走、台帳を通さないデータベース。予算は Pub/Sub とメールに通知する（通知だけで、課金は止まらない）。監査ログの `CreateDatabase` を通知し、Terraform SA 以外が作ったときは重大として通知する | `budget.tf`、`audit_alerts.tf`（どちらも既定で作る） |
-| **Security Rules の反映は Terraform だけ** | Rules の権限はプロジェクト単位でしか付けられない。アプリのデプロイ経路に渡すと、他のアプリの DB を全開放できてしまう | デプロイ SA に `firebaserules.*` の反映権限を付けない。独自の `apps/*/firestore.rules` は CODEOWNERS でレビュー必須、反映は `deploy.yml` の platform ジョブ（承認つき）。標準テンプレートは `platform/rules-templates/` |
+| **予算アラートと、データベース作成のアラート** | 費用の暴走、台帳を通さないデータベース。予算は Pub/Sub とメールに通知する。`stop_billing_at_budget` を有効にすると、予算を使い切ったときに課金を止める（全アプリが止まる。既定は無効）。監査ログの `CreateDatabase` を通知し、Terraform SA 以外が作ったときは重大として通知する | `budget.tf`、`audit_alerts.tf`（どちらも既定で作る） |
+| **Security Rules の反映は Terraform だけ** | Rules の権限はプロジェクト単位でしか付けられない。アプリのデプロイ経路に渡すと、他のアプリの DB を全開放できてしまう | デプロイ SA に `firebaserules.*` の反映権限を付けない。セルフサービスのアプリの `firestore.rules` は静的検査を通れば自動で反映、レビューする台帳（`apps.yaml`）のアプリは CODEOWNERS のレビューと承認つきの反映。標準テンプレートは `platform/rules-templates/` |
 | **Tier 0 は HTTP 関数を作らない** | 認証チェック漏れ・公開設定ミス。画面からは Firestore に書き込み、Firestore トリガーと `onSchedule` で処理する | Skill ＋ `pnpm policy`（`onRequest` / `onCall` を検出） |
 | **サプライチェーン対策** | 乗っ取られたパッケージ・`postinstall` の悪用。Functions はクラウド側で依存を入れ直すので、esbuild で 1 ファイルにまとめ、クラウド側で入る依存を 2 つに絞る | `pnpm-workspace.yaml`、依存の許可リスト、OSV-Scanner |
 | **`(default)` DB・既定のバケットを作らない** | DB 名の指定を忘れたときに、共有の場所へ書き込むこと | Terraform（作らない）＋ デプロイ SA に DB を作る権限がない |
 | **テナントごとの実行 SA と IAM Conditions** | 関数が他のアプリの DB・シークレットを読むこと | `modules/app-tenant` |
-| **鍵なしのデプロイ（WIF）** | 手元の PC に本番の権限を置くこと。SA を借用できるのは `main` で動くワークフローだけ | `bootstrap/github_wif.tf`、`deploy.yml` |
-| **台帳と有効期限** | 誰も管理していないアプリが残り続けること | `platform/catalog/`、`pnpm policy`（期限切れは CI が失敗） |
+| **アプリのコードが動くジョブには、そのテナントの権限だけ** | アプリのビルド・テスト・関数のコード（レビューなしでマージできる）が、基盤の SA や他のアプリの SA を借用すること。SA の借用を「リポジトリ × ブランチ × GitHub Environment」で絞り、デプロイ SA をテナントごとに分ける（借用できる実行 SA は自分のものだけ）。Hosting は、アプリのコードを実行しない別のジョブ・別の SA で行う | `bootstrap/github_wif.tf`、`modules/app-tenant`、`deploy.yml`（`app-build` / `app-deploy` / `app-hosting`） |
+| **他人のアプリを変えられない** | あるアプリの担当者が、他のアプリのコードや台帳を書き換えること。PR を出した人・push した人が、マージ先の台帳の `github_maintainers` にいるかを確かめる | `pnpm policy`（PR のとき）＋ ブランチ保護 |
+| **オーナーは自分のアプリだけ見える** | 動かしたアプリの中身を見られないこと・他のアプリまで見えること。自分の DB の閲覧と、自分の関数のログ（アプリごとのログバケットのビュー）だけ | `modules/app-tenant` |
+| **鍵なしのデプロイ（WIF）** | 手元の PC に本番の権限を置くこと。SA を借用できるのは、`main` で動く、決まった GitHub Environment のジョブだけ | `bootstrap/github_wif.tf`、`deploy.yml` |
+| **台帳・停止スイッチ・有効期限** | 誰も管理していないアプリが残り続けること、止めたいときに止められないこと | `platform/catalog/`（`enabled: false` で、そのアプリの画面・データベース・関数が止まる。`expires` を過ぎると自動で止まる） |
 
 設計の詳細は [docs/platform_design.md](./docs/platform_design.md)、最小権限の `firebase deploy` でつまずいた点と対処は同 §9 にあります。
 
@@ -120,7 +123,7 @@ Google Cloud コンソールも Terraform も触りません。手元の PC に�
 │   │   ├── apps.yaml                        # エンジニアがレビューするアプリ（独自の Rules・シークレット・外部への送信）
 │   │   └── self-service/                    # 標準の型に収まる Tier 0 のアプリ（1 アプリ 1 ファイル。レビューなしで自動反映）
 │   ├── rules-templates/                     # 事前に承認した標準の Security Rules
-│   ├── terraform/                           # 共有プロジェクト・WIF・デプロイ SA・予算と監査のアラート・テナント
+│   ├── terraform/                           # 共有プロジェクト・WIF・予算と監査のアラート・テナント（実行 SA・デプロイ SA・ログ）
 │   └── policies/                            # CI のポリシーチェック・レーンの判定・plan の確認・依存の許可リスト
 ├── apps/
 │   └── news-watcher/                        # 第 1 号アプリ（RSS を Gemini で採点・要約して Slack に配信）
@@ -144,6 +147,7 @@ Google Cloud コンソールも Terraform も触りません。手元の PC に�
 | 公開にあたって一般化した部分 | **静的な検証のみ** | `platform/config.json` への設定の集約、WIF のブランチ単位の制限（`attribute.repo_ref`）、bash に書き直したスクリプト、GitHub Actions の `deploy.yml`。`terraform validate`・単体テスト・ポリシーチェック・CI は通っているが、この形のまま新しいプロジェクトに適用して確かめてはいない |
 | CI のポリシーチェック | 実装済み（簡易） | 台帳・レーンの判定・`firebase.json` の担当範囲・HTTP 関数の禁止・Rules・依存の許可リスト・秘密情報。文字列と正規表現による検査で、構文解析はしていない |
 | 2 つのレーン・予算アラート・データベース作成のアラート・TTL | **手元の検証のみ** | `terraform validate`、ポリシーチェックと plan の確認の単体テスト、標準の Rules テンプレート 2 つを Firestore エミュレータで動かした許可・拒否の確認。実際のプロジェクトにはまだ適用しておらず、`deploy.yml` の自動反映のジョブは GitHub Actions の上で動かしていない |
+| Environment 単位の SA の借用・テナントごとのデプロイ SA・Hosting の別ジョブ・担当者の検査・オーナーのログビュー | **手元の検証のみ** | `terraform validate`、ポリシーチェックの単体テスト、ワークフローの構文の確認まで。実際のプロジェクトと GitHub Actions の上では動かしていない（確かめる項目は [platform_design.md §9](docs/platform_design.md)） |
 | まだ無いもの | 未実装 | CI での Rules のユニットテスト、gitleaks、2 つ目のテナントでの分離の実機確認、Tier 1 の Storage バケット、App Check |
 
 ※ 作者の検証環境で、一般化する前の構成（プロジェクト ID などを直接書いた状態）で確認したものです。

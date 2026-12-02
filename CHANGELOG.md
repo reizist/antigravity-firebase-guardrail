@@ -5,6 +5,30 @@
 
 ## Unreleased
 
+**管理する側・作る側が満たすべき条件を先に決め、足りなかった「財布の上限」「止める」「入口の軽さ」を足す**（[docs/platform_design.md](docs/platform_design.md) §0・§3.5）。**実機では未検証**（手元の `terraform validate` とポリシーチェックの単体テストだけ）。
+
+- **請求の上限**（`budget_stop.tf`・`platform/budget-stop/`）：`platform/config.json` に `"stop_billing_at_budget": true` を書くと、プロジェクト全体の実績が予算に達したときに、関数 `fga-budget-stop` が課金アカウントを外す（同居する全アプリが止まる。既定は無効）。
+- **関数の同時実行数の上限**：`maxInstances` は数値で直接書き、`max_instances_per_function`（既定 3）を超えると `pnpm policy` が止める（これまでは、書いてあるかだけを見ていた）。
+- **アプリを止める**：台帳に `enabled: false` を書くと、そのテナントの画面（Hosting のサイトを無効）・データベース（Rules を全拒否）・関数（実行 SA を無効）が止まる。データは消えない。
+- **有効期限は任意に。過ぎたら自動で止まる**：これまでは必須で、期限切れは CI の違反だった（1 つのアプリの期限切れで、全アプリの CI が止まった）。`deploy.yml` が毎日 1 回 plan を取り直して、期限切れを止める。
+- **台帳に必ず書くのは `owners` と `github_maintainers` だけ**：`tier`・`data_class`・`handles_pii`・`rules_template`・`admins` などは、省くと安全な側の既定値（Tier 0・`internal`・個人情報なし・`internal-team-collab`・`owners` の個人）になる。`rules_template` を省いたときの値は、Terraform では `custom` だったのを `internal-team-collab` に変えた（これまで CI が必須にしていたので、既存の台帳には影響しない）。
+- **`deploy.yml`**：セルフサービスの台帳が変わったアプリもデプロイの対象にする（再開したアプリの画面をデプロイし直す）。Terraform に `hashicorp/archive` プロバイダを追加。
+
+### 前回の Unreleased（スコープを IAM で閉じる）
+
+**「一定のスコープの中では自由」を、IAM で閉じる。** アプリのコードが動くジョブには、そのアプリのテナントの権限しか渡さない。0.2.0 までの構成から取り込むときは [docs/runbook.md](docs/runbook.md) §8 の移行手順（bootstrap の再実行 → 台帳と `firebase.json` の修正 → 基盤の反映）に従う。**実機（GitHub Actions と共有プロジェクト）では未検証**（[docs/platform_design.md](docs/platform_design.md) §9）。
+
+- **SA の借用を GitHub Environment 単位に**（`bootstrap/github_wif.tf`）：これまでは `main` で動くジョブなら何でも `terraform-sa` を借用できたので、アプリのビルド・テスト・関数のコード（レビューなしでマージできる）から `terraform-sa` に届いた。借用の条件を「リポジトリ × ブランチ × Environment」にした。`terraform-sa` は `platform` / `platform-auto`、`deploy-<app>` は `app-<app>`、`fga-hosting` は `hosting`。
+- **デプロイ SA をテナントごとに**（`modules/app-tenant`）：共有の `fga-deployer` をやめ、`deploy-<app>` を払い出す。借用できる実行 SA は自分の `app-<app>` だけなので、他のアプリの実行 SA で関数を動かして DB・シークレットを読むことができない。
+- **Hosting は、アプリのコードを実行しないジョブで**：`firebasehosting.admin` はサイト単位に分けられないので、共有の `fga-hosting` に移し、`scripts/deploy_hosting.sh`（サイトは app id から基盤が決める）だけが使う。
+- **`deploy.yml` を 3 つのジョブに**：`app-build`（認証情報なし）→ `app-deploy`（関数・インデックス）→ `app-hosting`（画面）。`platform-plan` は、反映の直前にポリシーチェックをもう一度行う。
+- **他人のアプリを変えられない**：台帳に `github_maintainers`（必須）、`platform/config.json` に `platform_maintainers` を追加。PR を出した人・push した人が、マージ先の台帳の担当者かを `pnpm policy` が確かめる。
+- **ポリシーチェック**：`firebase.json` の `predeploy` / `postdeploy` を禁止。レビューする台帳の独自 Rules のアプリに、CODEOWNERS の行があるかを確かめる（`apps/*/firestore.rules` のレビューが実装と文書でずれていたのを、実装に合わせて整理）。
+- **オーナーが自分の関数のログを読める**：アプリごとのログバケット `app-<app>` とビュー `owners`（設計書にあったが未実装だった）。
+- **自動反映のレーン**：新しいオーナーへの npm リモートリポジトリの読み取りの追加を、`plan-guard.mjs` が認める（初めてアプリを作る人の台帳が、承認つきのレーンに回っていた）。
+
+### 前回までの Unreleased
+
 **アプリを作るたびの承認待ちを減らす 2 つのレーンと、初回構築で入れる予算・監査のアラート。** 0.1.0 から取り込むときは [docs/runbook.md](docs/runbook.md) §8 の手順（bootstrap の再実行 → 基盤の反映）に従う。台帳には `handles_pii` と `rules_template` が必須になった。
 
 - **2 つのレーン**：標準の型（Tier 0・個人情報なし・標準の Rules テンプレート・シークレットなし・外部への送信なし）に収まるアプリは、新しい台帳 `platform/catalog/self-service/<app>.yaml` に登録すると、レビューも承認もなしでデータベースまで払い出される。それ以外は従来どおり `platform/catalog/apps.yaml`（CODEOWNERS のレビューと、反映前の承認）。`deploy.yml` は、変わったのがセルフサービスの台帳だけで、plan の中身もそのアプリのテナントの作成・変更だけのとき（`platform/policies/plan-guard.mjs`）に限り、承認なしで apply する。

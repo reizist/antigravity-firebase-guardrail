@@ -44,7 +44,7 @@ apps/<app>/
     └── test/                # Vitest（ロジックの単体テスト）
 ```
 
-`firebase.json` で変えるのは 3 か所だけ：`hosting.site`（`<site_prefix>-<app>`）、`firestore[].database`（`<app>`）、`functions[].codebase`（`<app>`）。標準テンプレートのアプリは、もう 1 か所 `firestore[].rules` を `firestore.standard.rules` にする。`storage` や `hosting.rewrites` で関数を呼ぶ設定は足さない。
+`predeploy` / `postdeploy` は書かない（`pnpm policy` が止める。ビルドは `pnpm build`）。`firebase.json` で変えるのは 3 か所だけ：`hosting.site`（`<site_prefix>-<app>`）、`firestore[].database`（`<app>`）、`functions[].codebase`（`<app>`）。標準テンプレートのアプリは、もう 1 か所 `firestore[].rules` を `firestore.standard.rules` にする。`storage` や `hosting.rewrites` で関数を呼ぶ設定は足さない。
 
 ## Security Rules の雛形（`firestore.rules`）
 
